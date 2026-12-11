@@ -1,0 +1,5 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "draw_text_sdl_gizlet_font.patch",
+])

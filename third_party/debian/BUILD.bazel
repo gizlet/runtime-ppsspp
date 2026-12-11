@@ -1,0 +1,8 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "defs.bzl",
+    "packages.json",
+    "packages.lock.json",
+    "update_sources_lock.py",
+])

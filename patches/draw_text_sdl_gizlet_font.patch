@@ -1,0 +1,32 @@
+--- a/Common/Render/Text/draw_text_sdl.cpp
++++ b/Common/Render/Text/draw_text_sdl.cpp
+@@ -13,6 +13,7 @@
+ #include "Common/Render/Text/draw_text.h"
+ #include "Common/Render/Text/draw_text_sdl.h"
+ #include <algorithm>
++#include <cstdlib>
+ #include <clocale>
+ 
+ #if defined(USE_SDL3_TTF)
+@@ -362,6 +363,21 @@
+ 		}
+ 	}
+ #endif
++
++	const char *gizletFontDir = getenv("GIZLET_FONT_DIR");
++	const std::string gizletFonts[] = {
++		(gizletFontDir && gizletFontDir[0])
++			? (std::string(gizletFontDir) + "/GizletSans-Regular.ttf")
++			: std::string("/data/device/runtime/1/share/fonts/GizletSans-Regular.ttf"),
++		(gizletFontDir && gizletFontDir[0])
++			? (std::string(gizletFontDir) + "/GizletSans-Bold.ttf")
++			: std::string("/data/device/runtime/1/share/fonts/GizletSans-Bold.ttf"),
++	};
++	for (const std::string &fontPath : gizletFonts) {
++		if (File::Exists(Path(fontPath))) {
++			addFallbackUnique(std::make_pair(fontPath, 0), false);
++		}
++	}
+ 
+ 	// Direct filesystem fallback paths for Linux, FreeBSD, OpenBSD, NetBSD
+ 	const char *standardFontPaths[] = {

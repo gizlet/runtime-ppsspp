@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Verify manifest.py, pack.py, sources.py, and Debian source lock invariants."""
+
+import hashlib
+import json
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+
+def main() -> None:
+    repo = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(repo / "scripts"))
+    from manifest import load_toml
+
+    toml_data = load_toml(repo / "gizlet.toml")
+    expected_version = toml_data["version"]
+    assert expected_version, toml_data
+
+    lock = json.loads((repo / "third_party" / "debian" / "packages.lock.json").read_text(encoding="utf-8"))
+    covered_bins = {
+        pkg
+        for src in lock.get("sources", [])
+        for pkg in src.get("binary_packages", [])
+    }
+    for req_bin in ("libc6", "libc6-dev", "libfreetype6", "libpng16-16t64"):
+        assert req_bin in covered_bins, f"Missing Debian source entry for {req_bin} in packages.lock.json"
+    for src in lock["sources"]:
+        assert src["files"], f"Empty file list for source {src['source']}"
+        for f in src["files"]:
+            assert len(f["sha256"]) == 64, f
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        manifest_path = tmp / "manifest.json"
+        subprocess.run(
+            [
+                sys.executable,
+                str(repo / "scripts" / "manifest.py"),
+                "--toml",
+                str(repo / "gizlet.toml"),
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--tier",
+                "lite",
+                "-o",
+                str(manifest_path),
+            ],
+            check=True,
+        )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["schema"] == 3, manifest
+        assert manifest["kind"] == "runtime", manifest
+        assert manifest["runtime"] == 1, manifest
+        assert manifest["id"] == "io.gizlet.runtime-ppsspp", manifest
+        assert manifest["version"] == expected_version, manifest
+        assert manifest["rootfs"] == "runtime.sqfs", manifest
+        assert manifest["entry"] == "bin/launch", manifest
+        assert manifest["names"]["zh-CN"] == "PPSSPP 运行时", manifest["names"]
+
+        fake_launch = tmp / "launch"
+        fake_launch.write_bytes(b"#!/bin/sh\necho ok\n")
+        fake_rootfs = tmp / "runtime.sqfs"
+        fake_rootfs.write_bytes(b"hsqs" + b"\x00" * 64)
+        fake_notice = tmp / "NOTICE.md"
+        fake_notice.write_text("# Notice\n", encoding="utf-8")
+        gzl_path = tmp / "pkg.gzl"
+
+        subprocess.run(
+            [
+                sys.executable,
+                str(repo / "scripts" / "pack.py"),
+                "--manifest",
+                str(manifest_path),
+                "--launch",
+                str(fake_launch),
+                "--rootfs",
+                str(fake_rootfs),
+                "--notice",
+                str(fake_notice),
+                "-o",
+                str(gzl_path),
+            ],
+            check=True,
+        )
+
+        with tarfile.open(gzl_path, "r:gz") as tf:
+            members = {m.name: m for m in tf.getmembers()}
+            for m in members.values():
+                assert not m.issym() and not m.islnk(), f"Symlink disallowed in .gzl: {m.name}"
+            for req in ("manifest.json", "bin/launch", "runtime.sqfs", "NOTICE.md", "CHECKSUMS"):
+                assert req in members, f"Missing {req} in .gzl"
+            assert (members["bin/launch"].mode & 0o111) != 0, "bin/launch must be executable"
+            checksums_txt = tf.extractfile(members["CHECKSUMS"]).read().decode("utf-8")
+            for line in checksums_txt.strip().splitlines():
+                digest, rel = line.split("  ", 1)
+                actual = hashlib.sha256(tf.extractfile(members[rel]).read()).hexdigest()
+                assert digest == actual, f"Checksum mismatch for {rel}: {digest} != {actual}"
+
+        fake_up = tmp / "ppsspp-2.0.tar.xz"
+        fake_up.write_bytes(b"upstream")
+        fake_deb = tmp / "glibc_2.43-8.dsc"
+        fake_deb.write_bytes(b"dsc")
+        fake_relink = tmp / "launch-relink.tar"
+        fake_relink.write_bytes(b"relink")
+        src_tar = tmp / "source.tar"
+        prefix = f"io.gizlet.runtime-ppsspp-{expected_version}"
+
+        subprocess.run(
+            [
+                sys.executable,
+                str(repo / "scripts" / "sources.py"),
+                "--repo-root",
+                str(repo),
+                "--prefix",
+                prefix,
+                "--notice",
+                str(fake_notice),
+                "--upstream",
+                str(fake_up),
+                "--debian-source",
+                str(fake_deb),
+                "--relink",
+                str(fake_relink),
+                "-o",
+                str(src_tar),
+            ],
+            check=True,
+        )
+        with tarfile.open(src_tar, "r") as tf:
+            names = {m.name for m in tf.getmembers()}
+            for req in (
+                f"{prefix}/repo/gizlet.toml",
+                f"{prefix}/NOTICE.md",
+                f"{prefix}/upstream/ppsspp-2.0.tar.xz",
+                f"{prefix}/debian-source/glibc_2.43-8.dsc",
+                f"{prefix}/relink/launch-relink.tar",
+            ):
+                assert req in names, f"Missing {req} in source.tar"
+
+    print("package_test.py: ALL PASSED")
+
+
+if __name__ == "__main__":
+    main()

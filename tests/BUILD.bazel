@@ -1,0 +1,23 @@
+load("//runtime:defs.bzl", "forky_vm_test")
+
+package(default_visibility = ["//visibility:public"])
+
+forky_vm_test(
+    name = "smoke_test",
+    cpus = 4,
+    data = [
+        "//runtime:ppsspp-assets.tar",
+        "//runtime:ppsspp_headless",
+        "//runtime:ppsspp_tests",
+        "//runtime:runtime",
+    ],
+    guest_args = [
+        "$(rootpath //runtime:runtime)",
+        "$(rootpath //runtime:ppsspp_headless)",
+        "$(rootpath //runtime:ppsspp-assets.tar)",
+        "$(rootpath //runtime:ppsspp_tests)",
+    ],
+    mem = 4096,
+    src = "smoke_test.sh",
+    sysroot = "//runtime:forky_sysroot",
+)
