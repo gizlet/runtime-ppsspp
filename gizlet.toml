@@ -4,7 +4,6 @@ version = "2.0.0"
 kind = "runtime"
 runtime = 1
 license = "GPL-2.0-or-later"
-homepage = "https://www.ppsspp.org/"
 description = "PPSSPP 2.0 PlayStation Portable emulator runtime for Gizlet OS"
 color = "#1f5a9c"
 
@@ -23,8 +22,7 @@ ja = "PSP ゲームおよび自作ソフト向け PPSSPP 2.0（SDL3 KMSDRM + Ope
 ko = "PSP 게임 및 홈브류용 PPSSPP 2.0(SDL3 KMSDRM + OpenGL ES) 런타임"
 
 [links]
-source = "https://github.com/gizlet/runtime-ppsspp"
-upstream = "https://github.com/hrydgard/ppsspp"
+website = "https://www.ppsspp.org/"
 
 [[packages]]
 target = "aarch64-unknown-linux-gnu"
