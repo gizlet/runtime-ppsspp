@@ -1,0 +1,33 @@
+id = "io.gizlet.runtime-ppsspp"
+name = "PPSSPP Runtime"
+version = "2.0.0"
+kind = "runtime"
+runtime = 1
+license = "GPL-2.0-or-later"
+homepage = "https://www.ppsspp.org/"
+description = "PPSSPP 2.0 PlayStation Portable emulator runtime for Gizlet OS"
+color = "#1f5a9c"
+
+[names]
+en = "PPSSPP Runtime"
+zh-CN = "PPSSPP 运行时"
+zh-TW = "PPSSPP 執行時期"
+ja = "PPSSPP ランタイム"
+ko = "PPSSPP 런타임"
+
+[descriptions]
+en = "Standalone PPSSPP 2.0 (SDL3 KMSDRM + OpenGL ES) runtime for PSP games and homebrew"
+zh-CN = "适用于 PSP 游戏和自制程序的 PPSSPP 2.0（SDL3 KMSDRM + OpenGL ES）独立运行时"
+zh-TW = "適用於 PSP 遊戲與自製程式的 PPSSPP 2.0（SDL3 KMSDRM + OpenGL ES）獨立執行時期"
+ja = "PSP ゲームおよび自作ソフト向け PPSSPP 2.0（SDL3 KMSDRM + OpenGL ES）ランタイム"
+ko = "PSP 게임 및 홈브류용 PPSSPP 2.0(SDL3 KMSDRM + OpenGL ES) 런타임"
+
+[links]
+source = "https://github.com/gizlet/runtime-ppsspp"
+upstream = "https://github.com/hrydgard/ppsspp"
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+rootfs = "runtime.sqfs"
+entry = "bin/launch"

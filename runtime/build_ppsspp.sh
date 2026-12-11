@@ -1,0 +1,99 @@
+#!/bin/sh
+# Builds PPSSPP 2.0 (PPSSPPSDL + PPSSPPHeadless) inside the pinned Debian forky
+# sysroot against our slim SDL3 + static SDL3_ttf.
+set -eu
+
+sdl_bin_out=$1
+headless_bin_out=$2
+assets_tar_out=$3
+tests_tar_out=$4
+copyright_out=$5
+
+work=/tmp/ppsspp-work
+sdl_stage=/tmp/sdl3-stage
+rm -rf "$work" "$sdl_stage"
+mkdir -p "$work" "$sdl_stage"
+
+tar -xf /in/sdl3-install.tar -C "$sdl_stage"
+tar -xf /in/ppsspp.tar.xz -C "$work"
+
+src=$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'ppsspp-*' | head -n 1)
+[ -n "$src" ] || { echo "missing PPSSPP source dir" >&2; exit 1; }
+
+if [ -d /in/patches ]; then
+    for p in /in/patches/*.patch; do
+        [ -f "$p" ] || continue
+        patch -d "$src" -p1 < "$p"
+    done
+fi
+
+# Note: CMake passes FindSDL3/FindSDL3_ttf via CMAKE_PREFIX_PATH inside $sdl_stage/usr.
+# PKG_CONFIG_PATH lets CMake find sdl3.pc / sdl3-ttf.pc if needed.
+export PKG_CONFIG_PATH="$sdl_stage/usr/lib/aarch64-linux-gnu/pkgconfig"
+
+#PPSSPP uses OpenGL ES 2/3 through SDL3's KMSDRM context (USING_EGL=OFF so
+#SDLGLGraphicsContext lets SDL3 create the native KMSDRM/GBM/EGL surface).
+cmake -S "$src" -B "$work/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH="$sdl_stage/usr" \
+    -DCMAKE_INCLUDE_PATH="$sdl_stage/usr/include" \
+    -DCMAKE_LIBRARY_PATH="$sdl_stage/usr/lib/aarch64-linux-gnu" \
+    -DCMAKE_DISABLE_FIND_PACKAGE_X11=TRUE \
+    -DCMAKE_DISABLE_FIND_PACKAGE_Wayland=TRUE \
+    -DCMAKE_DISABLE_FIND_PACKAGE_Fontconfig=TRUE \
+    -DCMAKE_C_FLAGS="-march=armv8-a -O2" \
+    -DCMAKE_CXX_FLAGS="-march=armv8-a -O2" \
+    -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,$sdl_stage/usr/lib/aarch64-linux-gnu" \
+    -DCMAKE_INSTALL_RPATH='$ORIGIN/lib' \
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+    -DOPENGL_LIBRARIES="-Wl,--push-state,--no-as-needed,-lGLESv2,-lEGL,--pop-state" \
+    -DUSING_GLES2=ON \
+    -DUSING_EGL=OFF \
+    -DPPSSPP_NO_X11=ON \
+    -DUSING_X11_VULKAN=OFF \
+    -DUSE_WAYLAND_WSI=OFF \
+    -DUSE_VULKAN_DISPLAY_KHR=OFF \
+    -DHEADLESS=ON \
+    -DUSE_FFMPEG=ON \
+    -DUSE_SYSTEM_FFMPEG=OFF \
+    -DUSE_DISCORD=OFF \
+    -DUSE_MINIUPNPC=ON \
+    -DUSE_SYSTEM_MINIUPNPC=OFF \
+    -DUSE_SYSTEM_SNAPPY=OFF \
+    -DUSE_SYSTEM_LIBZIP=OFF \
+    -DUSE_SYSTEM_LIBCHDR=OFF \
+    -DUSE_SYSTEM_LIBPNG=ON \
+    -DUSE_SYSTEM_ZSTD=ON \
+    -DUNITTEST=OFF
+
+cmake --build "$work/build" --target PPSSPPSDL PPSSPPHeadless
+
+# Stage outputs
+cp "$work/build/PPSSPPSDL" "/out/$sdl_bin_out"
+cp "$work/build/PPSSPPHeadless" "/out/$headless_bin_out"
+strip --strip-unneeded "/out/$sdl_bin_out" "/out/$headless_bin_out"
+chmod 755 "/out/$sdl_bin_out" "/out/$headless_bin_out"
+
+# Verify assets and replacement fonts exist in CMake's staged assets directory.
+[ -f "$work/build/assets/ppge_atlas.zim" ] || { echo "missing ppge_atlas.zim" >&2; exit 1; }
+[ -f "$work/build/assets/flash0/font/ltn0.pgf" ] || { echo "missing flash0/font/ltn0.pgf" >&2; exit 1; }
+rm -rf "$work/build/assets/.git"* "$work/build/assets/mime" "$work/build/assets/lang/README.md"
+
+tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+    -cf "/out/$assets_tar_out" -C "$work/build" assets
+
+# Stage pspautotests (CPU/ALU/FPU/LSU + test harness) for smoke tests.
+[ -f "$src/pspautotests/tests/cpu/cpu_alu/cpu_alu.prx" ] || { echo "missing pspautotests cpu_alu.prx" >&2; exit 1; }
+tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+    -cf "/out/$tests_tar_out" -C "$src/pspautotests" LICENSE.txt tests
+
+{
+    cat "$src/LICENSE.TXT"
+    echo ""
+    echo "================================================================"
+    echo "Vendored FFmpeg (ext/ffmpeg)"
+    echo "================================================================"
+    cat "$src/ext/ffmpeg/README.md"
+    echo ""
+    cat "$src/ext/ffmpeg/COPYING.LGPLv2.1"
+} > "/out/$copyright_out"

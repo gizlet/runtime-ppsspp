@@ -1,0 +1,74 @@
+load("@gizlet_os//devops/bazel/debian:defs.bzl", "debian_rootfs")
+load(":defs.bzl", "forky_sysroot", "ppsspp_build", "runtime_sqfs", "sdl3_bundle")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "defs.bzl",
+    "build_rootfs.sh",
+    "build_sdl3.sh",
+    "build_ppsspp.sh",
+    "build_runtime.sh",
+])
+
+debian_rootfs(
+    name = "bookworm_rootfs",
+    bootstrap_busybox = "@debian_bookworm_arm64//:bootstrap/bin/busybox",
+    debs = "@debian_bookworm_arm64//:debs",
+    script = ":build_rootfs.sh",
+)
+
+forky_sysroot(
+    name = "forky_sysroot",
+    bootstrap_rootfs = ":bookworm_rootfs",
+    debs = "@debian_forky_ppsspp//:debs",
+    directories = ["dev", "proc", "sys", "tmp", "run", "in", "out"],
+    out = "forky-sysroot.sqfs",
+)
+
+sdl3_bundle(
+    name = "sdl3",
+    out = "sdl3-install.tar",
+    sdl3_src = "@sdl3_src//file",
+    sdl3_ttf_src = "@sdl3_ttf_src//file",
+    sysroot = ":forky_sysroot",
+)
+
+ppsspp_build(
+    name = "ppsspp",
+    assets_tar = "ppsspp-assets.tar",
+    copyright_out = "ppsspp.copyright",
+    headless_bin = "PPSSPPHeadless",
+    patches = [
+        "//patches:draw_text_sdl_gizlet_font.patch",
+    ],
+    ppsspp_src = "@ppsspp_src//file",
+    sdl3_bundle = ":sdl3",
+    sdl_bin = "PPSSPPSDL",
+    sysroot = ":forky_sysroot",
+    tests_tar = "ppsspp-tests.tar",
+)
+
+filegroup(
+    name = "ppsspp_headless",
+    srcs = [":ppsspp"],
+    output_group = "headless",
+)
+
+filegroup(
+    name = "ppsspp_tests",
+    srcs = [":ppsspp"],
+    output_group = "tests",
+)
+
+runtime_sqfs(
+    name = "runtime",
+    debs = "@debian_forky_ppsspp//:debs",
+    launch_bin = "//app:launch",
+    out = "runtime.sqfs",
+    ppsspp_assets = ":ppsspp-assets.tar",
+    ppsspp_bin = ":PPSSPPSDL",
+    ppsspp_copyright = ":ppsspp.copyright",
+    sdl3_bundle = ":sdl3",
+    sysroot = ":forky_sysroot",
+)

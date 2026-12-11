@@ -1,0 +1,58 @@
+module(
+    name = "gizlet_runtime_ppsspp",
+    version = "2.0.0",
+)
+
+bazel_dep(name = "rules_cc", version = "0.2.28")
+bazel_dep(name = "rules_rust", version = "0.75.0")
+bazel_dep(name = "gizlet_os", version = "0.0.0")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    versions = ["1.100.0"],
+)
+use_repo(rust, "rust_toolchains")
+register_toolchains("@rust_toolchains//:all")
+
+archive_override(
+    module_name = "gizlet_os",
+    integrity = "sha256-lSJZG4Mh4PPwxMRcfs5Ykzf+2nsErLgWOEHyevPxlI0=",
+    strip_prefix = "os-d5a50933b374918d328e13f5604b514b26dc565f",
+    urls = ["https://github.com/gizlet/os/archive/d5a50933b374918d328e13f5604b514b26dc565f.tar.gz"],
+)
+
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "ppsspp_src",
+    downloaded_file_path = "ppsspp-2.0.tar.xz",
+    sha256 = "c0950f209c62284e7c2429d8668a42ab0c3d2a65c9402440a76475499d40d2da",
+    urls = ["https://github.com/hrydgard/ppsspp/releases/download/v2.0/ppsspp-2.0.tar.xz"],
+)
+
+http_file(
+    name = "sdl3_src",
+    downloaded_file_path = "SDL3-3.4.22.tar.gz",
+    sha256 = "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427",
+    urls = ["https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz"],
+)
+
+http_file(
+    name = "sdl3_ttf_src",
+    downloaded_file_path = "SDL3_ttf-3.2.2.tar.gz",
+    sha256 = "63547d58d0185c833213885b635a2c0548201cc8f301e6587c0be1a67e1e045d",
+    urls = ["https://github.com/libsdl-org/SDL_ttf/releases/download/release-3.2.2/SDL3_ttf-3.2.2.tar.gz"],
+)
+
+debian_ext = use_extension("@gizlet_os//devops/bazel/debian:repositories.bzl", "debian")
+use_repo(debian_ext, "debian_bookworm_arm64")
+
+debian_packages = use_repo_rule("@gizlet_os//devops/bazel/debian:repositories.bzl", "debian_packages")
+
+debian_packages(
+    name = "debian_forky_ppsspp",
+    lock = "//third_party/debian:packages.lock.json",
+)
+
+

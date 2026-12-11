@@ -1,0 +1,35 @@
+# Third-Party Notices
+
+This package distributes **io.gizlet.runtime-ppsspp** (`PPSSPP Runtime`), a
+standalone emulator runtime for Gizlet OS built on upstream PPSSPP 2.0 and SDL3.
+
+Corresponding source code (including build recipes, patches, upstream archives,
+and Debian source package versions) is published alongside each release as
+`io.gizlet.runtime-ppsspp-<version>-source.tar`.
+
+## Components
+
+### PPSSPP 2.0
+- Upstream: <https://github.com/hrydgard/ppsspp> (release `v2.0`)
+- License: GNU General Public License v2.0 or later (`GPL-2.0-or-later`), with
+  vendored FFmpeg 3.0.2 subset under `LGPL-2.1-or-later` and other permissively
+  licensed third-party components in `ext/`.
+- Full license text and FFmpeg notice are included in upstream source archive
+  (`LICENSE.TXT`, `ext/ffmpeg/COPYING.LGPLv2.1`).
+
+### SDL3 (`3.4.22`) & SDL3_ttf (`3.2.2`)
+- Upstream: <https://github.com/libsdl-org/SDL> (`release-3.4.22`) and
+  <https://github.com/libsdl-org/SDL_ttf> (`release-3.2.2`)
+- License: `Zlib`
+- Configured for KMSDRM, OpenGL/OpenGL ES, ALSA, and evdev/udev (with X11,
+  Wayland, PulseAudio, JACK, PipeWire, and Vulkan disabled).
+
+### Gizlet Runtime Launcher (`bin/launch`)
+- Repository: <https://github.com/gizlet/runtime-ppsspp>
+- License: GNU General Public License v2.0 or later (`GPL-2.0-or-later`)
+
+### Debian `forky` (`20261208T000000Z`) Bundled Runtime Libraries
+- `libfreetype6` (FreeType License / GPL-2.0-or-later)
+- `libpng16-16t64` (libpng-2.0)
+- Per-package copyright files are preserved under `/usr/share/doc/*/copyright`
+  inside `runtime.sqfs` and aggregated into the release `NOTICE.md`.

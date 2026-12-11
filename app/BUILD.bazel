@@ -1,0 +1,38 @@
+load("@rules_cc//cc:defs.bzl", "cc_test")
+load("//runtime:defs.bzl", "forky_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+forky_cc_binary(
+    name = "launch",
+    srcs = [
+        "launch.c",
+        "ppsspp_cfg.c",
+        "ppsspp_cfg.h",
+    ],
+    copts = [
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    sysroot = "//runtime:forky_sysroot",
+)
+
+cc_test(
+    name = "ppsspp_cfg_test",
+    srcs = [
+        "ppsspp_cfg.c",
+        "ppsspp_cfg.h",
+        "ppsspp_cfg_test.c",
+    ],
+    copts = [
+        "-std=c11",
+        "-D_DEFAULT_SOURCE",
+        "-D_DARWIN_C_SOURCE",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+)
