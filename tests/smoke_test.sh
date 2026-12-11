@@ -176,8 +176,12 @@ exit 1
 EOF
 chmod 755 "$FAKE_BIN/gizlet"
 
-# Verify container mounts, Runtime 1 bindings, Memory Stick isolation, and input config.
+# Verify container mounts, Runtime 1 bindings, Memory Stick isolation, staging cleanup, and input config.
+STAGE_CHECK=/tmp/stage-check
+rm -rf "$STAGE_CHECK"
+mkdir -p "$STAGE_CHECK"
 dry_out=$(PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
     GIZLET_RUNNER_ROOT="$RT" \
     GIZLET_RUNTIME_1="$MOCK_RT1" \
     GIZLET_LANG=zh_CN \
@@ -188,6 +192,10 @@ printf '%s\n' "$dry_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso
     echo "FAIL: unexpected launch dry-run output: $dry_out" >&2
     exit 1
 }
+if [ -n "$(ls -A "$STAGE_CHECK")" ]; then
+    echo "FAIL: leftover staging directory in XDG_RUNTIME_DIR: $(ls -A "$STAGE_CHECK")" >&2
+    exit 1
+fi
 
 if [ "$(id -u)" -eq 0 ] && [ "${KRUN_BACKEND:-}" != namespace ]; then
     USER_SAVE=/tmp/fake-save-user

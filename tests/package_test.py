@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
-"""Verify manifest.py, pack.py, sources.py, and Debian source lock invariants."""
+"""Verify manifest.py, pack.py (ZIP .gzl), sources.py, gizlet.toml schema, and Debian source lock."""
 
 import hashlib
 import json
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path
+
+ALLOWED_TOML_FIELDS = {
+    "id", "name", "names", "version", "description", "descriptions", "kind",
+    "category", "subcategories", "tags", "color", "license", "runtime",
+    "publish", "web_play", "links", "icon", "cover", "pattern", "screenshots",
+    "about", "controls", "packages", "hosted", "background", "platform",
+}
+ALLOWED_LINK_KEYS = {
+    "website", "x", "bluesky", "mastodon", "youtube", "twitch", "discord",
+    "bilibili", "weibo", "xiaohongshu", "itch", "steam", "patreon", "kofi", "afdian",
+}
 
 
 def main() -> None:
@@ -16,6 +29,11 @@ def main() -> None:
     from manifest import load_toml
 
     toml_data = load_toml(repo / "gizlet.toml")
+    extra_fields = set(toml_data) - ALLOWED_TOML_FIELDS
+    assert not extra_fields, f"Unsupported gizlet.toml fields: {sorted(extra_fields)}"
+    extra_links = set(toml_data.get("links", {})) - ALLOWED_LINK_KEYS
+    assert not extra_links, f"Unsupported gizlet.toml links keys: {sorted(extra_links)}"
+
     expected_version = toml_data["version"]
     assert expected_version, toml_data
 
@@ -61,7 +79,8 @@ def main() -> None:
         assert manifest["names"]["zh-CN"] == "PPSSPP 运行时", manifest["names"]
 
         fake_launch = tmp / "launch"
-        fake_launch.write_bytes(b"#!/bin/sh\necho ok\n")
+        # ELF aarch64 stub magic so Store header checks and executable mode checks match cleanly.
+        fake_launch.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x02\x00\xb7\x00" + b"\x00" * 44)
         fake_rootfs = tmp / "runtime.sqfs"
         fake_rootfs.write_bytes(b"hsqs" + b"\x00" * 64)
         fake_notice = tmp / "NOTICE.md"
@@ -86,17 +105,21 @@ def main() -> None:
             check=True,
         )
 
-        with tarfile.open(gzl_path, "r:gz") as tf:
-            members = {m.name: m for m in tf.getmembers()}
-            for m in members.values():
-                assert not m.issym() and not m.islnk(), f"Symlink disallowed in .gzl: {m.name}"
+        with zipfile.ZipFile(gzl_path, "r") as zf:
+            infos = {info.filename: info for info in zf.infolist()}
+            for info in infos.values():
+                assert info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), info
+                assert info.file_size < 0xFFFFFFFF and info.compress_size < 0xFFFFFFFF, info
+                mode = (info.external_attr >> 16) & 0xFFFF
+                assert stat.S_ISREG(mode) and not stat.S_ISLNK(mode), f"Non-regular file mode in .gzl: {info.filename} ({oct(mode)})"
             for req in ("manifest.json", "bin/launch", "runtime.sqfs", "NOTICE.md", "CHECKSUMS"):
-                assert req in members, f"Missing {req} in .gzl"
-            assert (members["bin/launch"].mode & 0o111) != 0, "bin/launch must be executable"
-            checksums_txt = tf.extractfile(members["CHECKSUMS"]).read().decode("utf-8")
+                assert req in infos, f"Missing {req} in .gzl"
+            launch_mode = (infos["bin/launch"].external_attr >> 16) & 0xFFFF
+            assert (launch_mode & 0o111) != 0, "bin/launch must be executable in zip external_attr"
+            checksums_txt = zf.read("CHECKSUMS").decode("utf-8")
             for line in checksums_txt.strip().splitlines():
                 digest, rel = line.split("  ", 1)
-                actual = hashlib.sha256(tf.extractfile(members[rel]).read()).hexdigest()
+                actual = hashlib.sha256(zf.read(rel)).hexdigest()
                 assert digest == actual, f"Checksum mismatch for {rel}: {digest} != {actual}"
 
         fake_up = tmp / "ppsspp-2.0.tar.xz"

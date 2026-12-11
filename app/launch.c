@@ -861,7 +861,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int ns_flags = CLONE_NEWNS | CLONE_NEWPID;
+    int ns_flags = CLONE_NEWPID;
     if (!is_root) {
         ns_flags |= CLONE_NEWUSER;
     }
@@ -926,7 +926,11 @@ int main(int argc, char **argv) {
         return 143;
     }
 
-    /* Inside PID 1 of the private PID + mount namespace. */
+    /* Isolate the mount namespace inside pid1 so the outer monitor retains host / to rmdir(stage). */
+    if (unshare(CLONE_NEWNS) != 0) {
+        perror("launch: unshare CLONE_NEWNS");
+        return 1;
+    }
     if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
         perror("launch: MS_PRIVATE /");
         return 1;
