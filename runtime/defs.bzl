@@ -58,21 +58,81 @@ forky_sysroot = rule(
 
 def _forky_cc_binary_impl(ctx):
     out = ctx.actions.declare_file(ctx.attr.name)
+    relink_tar = ctx.actions.declare_file(ctx.attr.name + "-relink.tar")
     sources = [f for f in ctx.files.srcs if f.extension == "c"]
     if not sources:
         fail("srcs must contain at least one C file")
+
+    out_rel = out.path.removeprefix(ctx.bin_dir.path + "/" + ctx.label.package + "/")
+    relink_rel = relink_tar.path.removeprefix(ctx.bin_dir.path + "/" + ctx.label.package + "/")
+    copts = " ".join(ctx.attr.copts)
+    linkopts = " ".join(ctx.attr.linkopts)
+
+    compile_cmds = []
+    obj_paths = []
+    for f in sources:
+        obj_name = f.basename.removesuffix(".c") + ".o"
+        obj_path = "/tmp/relink/app/" + obj_name
+        obj_paths.append(obj_path)
+        compile_cmds.append(
+            "gcc {copts} -ffile-prefix-map=/in/= -c /in/{src} -o {obj}".format(
+                copts = copts,
+                src = f.path,
+                obj = obj_path,
+            ),
+        )
+    src_copy_cmds = [
+        "cp /in/{src} /tmp/relink/app/{name}".format(src = f.path, name = f.basename)
+        for f in ctx.files.srcs
+    ]
+    objs_str = " ".join(obj_paths)
+    rel_objs_str = " ".join(['"$DIR/app/' + p.rsplit("/", 1)[-1] + '"' for p in obj_paths])
+
+    script = """set -eu
+rm -rf /tmp/relink
+mkdir -p /tmp/relink/app
+{compile_cmds}
+{src_copy_cmds}
+gcc -static -s -o /out/{out_rel} {objs_str} {linkopts}
+
+cat <<'EOF' > /tmp/relink/relink.sh
+#!/usr/bin/env sh
+# Relink bin/launch object files against default or custom static glibc (LGPL-2.1 compliance).
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+CC=${{CC:-gcc}}
+OUT=${{1:-"$DIR/{name}"}}
+if [ -n "${{GLIBC_LIBDIR:-}}" ]; then
+    exec "$CC" -static -s -B "$GLIBC_LIBDIR" -L "$GLIBC_LIBDIR" -o "$OUT" {rel_objs_str} {linkopts}
+fi
+exec "$CC" -static -s -o "$OUT" {rel_objs_str} {linkopts}
+EOF
+chmod 0755 /tmp/relink/relink.sh
+
+# Smoke-check both default relink and custom-GLIBC_LIBDIR relink paths inside sysroot.
+/tmp/relink/relink.sh /tmp/relink-check-default
+GLIBC_LIBDIR=/usr/lib/aarch64-linux-gnu /tmp/relink/relink.sh /tmp/relink-check-glibc
+rm -f /tmp/relink-check-default /tmp/relink-check-glibc
+
+tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \\
+    -cf /out/{relink_rel} -C /tmp/relink .
+""".format(
+        compile_cmds = "\n".join(compile_cmds),
+        src_copy_cmds = "\n".join(src_copy_cmds),
+        out_rel = out_rel,
+        objs_str = objs_str,
+        linkopts = linkopts,
+        name = ctx.attr.name,
+        rel_objs_str = rel_objs_str,
+        relink_rel = relink_rel,
+    )
+
     krun_action(
         ctx,
         root_disk = ctx.file.sysroot,
         inputs = {f: f.path for f in ctx.files.srcs},
-        outputs = [out],
-        command = ["gcc"] + ctx.attr.copts + [
-            "-ffile-prefix-map=/in/=",
-            "-static",
-            "-s",
-            "-o",
-            "/out/" + out.path.removeprefix(ctx.bin_dir.path + "/" + ctx.label.package + "/"),
-        ] + ["/in/" + f.path for f in sources] + ctx.attr.linkopts,
+        outputs = [out, relink_tar],
+        command = ["/bin/sh", "-ec", script],
         env = {
             "LC_ALL": "C",
             "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch),
@@ -81,9 +141,12 @@ def _forky_cc_binary_impl(ctx):
         cpus = 2,
         mem = 2048,
         mnemonic = "ForkyCc",
-        progress_message = "Compiling static binary %{output} in forky sysroot",
+        progress_message = "Compiling static binary %{output} and relink bundle in forky sysroot",
     )
-    return [DefaultInfo(files = depset([out]), executable = out)]
+    return [
+        DefaultInfo(files = depset([out]), executable = out),
+        OutputGroupInfo(relink = depset([relink_tar])),
+    ]
 
 forky_cc_binary = rule(
     implementation = _forky_cc_binary_impl,

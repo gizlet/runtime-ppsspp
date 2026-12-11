@@ -11,9 +11,14 @@
 #include "ppsspp_cfg.h"
 
 #include <assert.h>
+#include <dirent.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static char *read_entire_file(const char *path) {
@@ -148,6 +153,94 @@ int main(void) {
     assert_contains(ctrls, "Circle = 10-190,1-62\n");
     assert_contains(ctrls, "Cross = 10-189\n");
     free(ctrls);
+
+    /* 6. Symlink safety: ppsspp.ini.new, ppsspp.ini, controls.ini, and PSP/SYSTEM symlinks */
+    char victim_file[512];
+    snprintf(victim_file, sizeof(victim_file), "%s/victim.txt", dir);
+    FILE *vf = fopen(victim_file, "wb");
+    assert(vf != NULL);
+    assert(fwrite("SAFE_SENTINEL", 1, 13, vf) == 13);
+    assert(fclose(vf) == 0);
+
+    char new_symlink[512];
+    snprintf(new_symlink, sizeof(new_symlink), "%s/PSP/SYSTEM/ppsspp.ini.new", dir);
+    assert(symlink(victim_file, new_symlink) == 0);
+    assert(ppsspp_apply_save_config(dir, "/game/", "en_US", sh_custom) == 0);
+    char *vcontent = read_entire_file(victim_file);
+    assert(strcmp(vcontent, "SAFE_SENTINEL") == 0);
+    free(vcontent);
+
+    assert(unlink(ini_path) == 0);
+    assert(symlink(victim_file, ini_path) == 0);
+    assert(ppsspp_apply_save_config(dir, "/game/", "en_US", sh_custom) == -1);
+    vcontent = read_entire_file(victim_file);
+    assert(strcmp(vcontent, "SAFE_SENTINEL") == 0);
+    free(vcontent);
+    assert(unlink(ini_path) == 0);
+
+    assert(ppsspp_apply_save_config(dir, "/game/", "en_US", sh_custom) == 0);
+    assert(unlink(controls_path) == 0);
+    assert(symlink(victim_file, controls_path) == 0);
+    assert(ppsspp_apply_save_config(dir, "/game/", "en_US", sh_custom) == -1);
+    vcontent = read_entire_file(victim_file);
+    assert(strcmp(vcontent, "SAFE_SENTINEL") == 0);
+    free(vcontent);
+    assert(unlink(controls_path) == 0);
+
+    /* Restore valid config files before testing write/close error preservation. */
+    assert(ppsspp_apply_save_config(dir, "/game/", "ja_JP", sh_custom) == 0);
+
+    /* 7. Preserve original INI files if fflush/fclose fails (e.g. disk full / EFBIG). */
+    char *orig_ini = read_entire_file(ini_path);
+    char *orig_ctrls = read_entire_file(controls_path);
+    struct ppsspp_input_cfg parsed_cfg;
+    ppsspp_parse_input_sh(sh_swapped, &parsed_cfg);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        signal(SIGXFSZ, SIG_IGN);
+        struct rlimit rl = {16, 16};
+        assert(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+        assert(ppsspp_set_ini_key(ini_path, "General", "Language", "ko_KR", 0) == -1);
+        assert(ppsspp_write_controls_ini(controls_path, &parsed_cfg) == -1);
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    char *after_ini = read_entire_file(ini_path);
+    char *after_ctrls = read_entire_file(controls_path);
+    assert(strcmp(orig_ini, after_ini) == 0);
+    assert(strcmp(orig_ctrls, after_ctrls) == 0);
+    free(orig_ini);
+    free(after_ini);
+    free(orig_ctrls);
+    free(after_ctrls);
+
+    char sys_dir[512];
+    snprintf(sys_dir, sizeof(sys_dir), "%s/PSP/SYSTEM", dir);
+    DIR *sd = opendir(sys_dir);
+    assert(sd != NULL);
+    struct dirent *de;
+    while ((de = readdir(sd)) != NULL) {
+        assert(strstr(de->d_name, ".tmp.") == NULL);
+    }
+    closedir(sd);
+
+    /* 8. Crafted symlink directory PSP/SYSTEM -> victim_dir must fail without writing into victim_dir. */
+    char victim_dir[512];
+    snprintf(victim_dir, sizeof(victim_dir), "%s/victim_dir", dir);
+    assert(mkdir(victim_dir, 0755) == 0);
+    char clear_cmd[600];
+    snprintf(clear_cmd, sizeof(clear_cmd), "rm -rf '%s/PSP/SYSTEM'", dir);
+    assert(system(clear_cmd) == 0);
+    assert(symlink(victim_dir, sys_dir) == 0);
+    assert(ppsspp_apply_save_config(dir, "/game/", "en_US", sh_custom) == -1);
+    char victim_ini[560];
+    snprintf(victim_ini, sizeof(victim_ini), "%s/ppsspp.ini", victim_dir);
+    assert(access(victim_ini, F_OK) != 0);
 
     /* Cleanup temp directory */
     char cmd[600];

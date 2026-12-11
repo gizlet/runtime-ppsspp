@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bundle corresponding source archive (repo recipes/patches + upstream tarballs)."""
+"""Bundle corresponding source archive (repo, upstream, Debian sources, static relink materials)."""
 
 import argparse
 import os
@@ -43,6 +43,8 @@ def main() -> None:
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--notice", required=True, type=Path)
     ap.add_argument("--upstream", action="append", default=[], type=Path)
+    ap.add_argument("--debian-source", action="append", default=[], type=Path)
+    ap.add_argument("--relink", action="append", default=[], type=Path)
     ap.add_argument("-o", "--output", required=True, type=Path)
     args = ap.parse_args()
 
@@ -66,6 +68,18 @@ def main() -> None:
             tf.add(
                 archive,
                 arcname=f"{args.prefix}/upstream/{archive.name}",
+                filter=_norm_filter,
+            )
+        for deb_src in sorted(args.debian_source, key=lambda p: p.name):
+            tf.add(
+                deb_src,
+                arcname=f"{args.prefix}/debian-source/{deb_src.name}",
+                filter=_norm_filter,
+            )
+        for relink_item in sorted(args.relink, key=lambda p: p.name):
+            tf.add(
+                relink_item,
+                arcname=f"{args.prefix}/relink/{relink_item.name}",
                 filter=_norm_filter,
             )
 

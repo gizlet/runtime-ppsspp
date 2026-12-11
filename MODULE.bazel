@@ -55,4 +55,11 @@ debian_packages(
     lock = "//third_party/debian:packages.lock.json",
 )
 
+debian_sources = use_repo_rule("//third_party/debian:defs.bzl", "debian_sources")
+
+debian_sources(
+    name = "debian_forky_sources",
+    lock = "//third_party/debian:packages.lock.json",
+)
+
 

@@ -1,13 +1,17 @@
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "ppsspp_cfg.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static void copy_str(char *dst, size_t dst_sz, const char *src) {
     if (!dst || dst_sz == 0) {
@@ -309,23 +313,147 @@ void ppsspp_parse_input_sh(const char *sh_text, struct ppsspp_input_cfg *out) {
     }
 }
 
-static int mkdir_p(const char *path, mode_t mode) {
-    char buf[1024];
-    size_t len = strlen(path);
-    if (len == 0 || len >= sizeof(buf)) {
+static int safe_open_dir_root(const char *path) {
+    if (!path || !path[0]) {
+        errno = EINVAL;
         return -1;
     }
-    memcpy(buf, path, len + 1);
-    for (char *q = buf + 1; *q; q++) {
-        if (*q == '/') {
-            *q = '\0';
-            if (mkdir(buf, mode) != 0 && errno != EEXIST) {
+    char clean[1024];
+    size_t len = strlen(path);
+    if (len >= sizeof(clean)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(clean, path, len + 1);
+    while (len > 1 && clean[len - 1] == '/') {
+        clean[--len] = '\0';
+    }
+    return open(clean, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static int safe_mkdir_open_at(int parent_fd, const char *name) {
+    if (!name || !name[0] || strchr(name, '/') != NULL ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (mkdirat(parent_fd, name, 0755) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static int split_parent_leaf(const char *path, char *dir_out, size_t dir_sz,
+                             const char **leaf_out) {
+    if (!path || !path[0]) {
+        errno = EINVAL;
+        return -1;
+    }
+    const char *slash = strrchr(path, '/');
+    if (!slash) {
+        copy_str(dir_out, dir_sz, ".");
+        *leaf_out = path;
+        return 0;
+    }
+    if (slash[1] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t dlen = (size_t)(slash - path);
+    if (dlen == 0) {
+        copy_str(dir_out, dir_sz, "/");
+    } else {
+        if (dlen >= dir_sz) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(dir_out, path, dlen);
+        dir_out[dlen] = '\0';
+    }
+    *leaf_out = slash + 1;
+    return 0;
+}
+
+static FILE *safe_read_open_at(int dirfd, const char *filename, int *io_err) {
+    *io_err = 0;
+    int fd = openat(dirfd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return NULL;
+        }
+        *io_err = 1;
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = ELOOP;
+        *io_err = 1;
+        return NULL;
+    }
+    FILE *in = fdopen(fd, "rb");
+    if (!in) {
+        close(fd);
+        *io_err = 1;
+        return NULL;
+    }
+    return in;
+}
+
+static int safe_create_tmp_at(int dirfd, const char *prefix,
+                              char *tmp_name, size_t tmp_sz, FILE **out_file) {
+    static unsigned counter = 0;
+    for (unsigned attempt = 0; attempt < 64; attempt++) {
+        unsigned seq = ++counter;
+        int n = snprintf(tmp_name, tmp_sz, ".%s.tmp.%ld.%u", prefix, (long)getpid(), seq);
+        if (n < 0 || (size_t)n >= tmp_sz) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        int fd = openat(dirfd, tmp_name,
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0644);
+        if (fd >= 0) {
+            FILE *f = fdopen(fd, "wb");
+            if (!f) {
+                int saved = errno;
+                close(fd);
+                unlinkat(dirfd, tmp_name, 0);
+                errno = saved;
                 return -1;
             }
-            *q = '/';
+            *out_file = f;
+            return 0;
+        }
+        if (errno != EEXIST) {
+            return -1;
         }
     }
-    if (mkdir(buf, mode) != 0 && errno != EEXIST) {
+    errno = EEXIST;
+    return -1;
+}
+
+static int safe_finish_replace_at(int dirfd, const char *tmp_name,
+                                  const char *target_name, FILE *out) {
+    int failed = ferror(out) != 0;
+    if (fflush(out) != 0) {
+        failed = 1;
+    }
+    if (fclose(out) != 0) {
+        failed = 1;
+    }
+    if (failed) {
+        unlinkat(dirfd, tmp_name, 0);
+        return -1;
+    }
+    struct stat st;
+    if (fstatat(dirfd, target_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(st.st_mode)) {
+        unlinkat(dirfd, tmp_name, 0);
+        errno = ELOOP;
+        return -1;
+    }
+    if (renameat(dirfd, tmp_name, dirfd, target_name) != 0) {
+        unlinkat(dirfd, tmp_name, 0);
         return -1;
     }
     return 0;
@@ -345,13 +473,19 @@ static void trim_ws(char *s) {
     }
 }
 
-int ppsspp_set_ini_key(const char *path, const char *section, const char *key,
-                       const char *value, int only_if_missing) {
-    FILE *in = fopen(path, "rb");
+static int set_ini_key_at(int dirfd, const char *filename, const char *section,
+                          const char *key, const char *value, int only_if_missing) {
+    int open_err = 0;
+    FILE *in = safe_read_open_at(dirfd, filename, &open_err);
+    if (open_err) {
+        return -1;
+    }
+
     char **lines = NULL;
     size_t n_lines = 0;
     size_t cap_lines = 0;
     int has_bom = 0;
+    int rc = -1;
 
     if (in) {
         char buf[4096];
@@ -368,12 +502,25 @@ int ppsspp_set_ini_key(const char *path, const char *section, const char *key,
             }
             if (n_lines == cap_lines) {
                 cap_lines = cap_lines ? cap_lines * 2 : 64;
-                lines = realloc(lines, cap_lines * sizeof(char *));
+                char **next = realloc(lines, cap_lines * sizeof(char *));
+                if (!next) {
+                    fclose(in);
+                    goto cleanup;
+                }
+                lines = next;
             }
-            lines[n_lines++] = strdup(buf);
+            lines[n_lines] = strdup(buf);
+            if (!lines[n_lines]) {
+                fclose(in);
+                goto cleanup;
+            }
+            n_lines++;
             idx++;
         }
-        fclose(in);
+        int read_err = ferror(in) != 0;
+        if (fclose(in) != 0 || read_err) {
+            goto cleanup;
+        }
     }
 
     int in_sec = 0;
@@ -409,58 +556,89 @@ int ppsspp_set_ini_key(const char *path, const char *section, const char *key,
                 }
                 if (*after == '=') {
                     if (only_if_missing) {
-                        for (size_t k = 0; k < n_lines; k++) free(lines[k]);
-                        free(lines);
-                        return 0;
+                        rc = 0;
+                        goto cleanup;
                     }
                     size_t needed = strlen(key) + strlen(value) + 8;
+                    char *repl = malloc(needed);
+                    if (!repl) {
+                        goto cleanup;
+                    }
+                    snprintf(repl, needed, "%s = %s", key, value);
                     free(lines[i]);
-                    lines[i] = malloc(needed);
-                    snprintf(lines[i], needed, "%s = %s", key, value);
+                    lines[i] = repl;
                     updated = 1;
                 }
             }
         }
     }
 
-    char tmp_path[1200];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.new", path);
-    FILE *out = fopen(tmp_path, "wb");
-    if (!out) {
-        for (size_t k = 0; k < n_lines; k++) free(lines[k]);
-        free(lines);
-        return -1;
+    char tmp_name[256];
+    FILE *out = NULL;
+    if (safe_create_tmp_at(dirfd, "ppsspp_ini", tmp_name, sizeof(tmp_name), &out) != 0) {
+        goto cleanup;
     }
 
-    if (has_bom) {
-        fwrite("\xEF\xBB\xBF", 1, 3, out);
+    int write_err = 0;
+    if (has_bom && fwrite("\xEF\xBB\xBF", 1, 3, out) != 3) {
+        write_err = 1;
     }
 
-    for (size_t i = 0; i <= n_lines; i++) {
+    for (size_t i = 0; !write_err && i <= n_lines; i++) {
         if (!updated && found_sec && i == insert_at) {
-            fprintf(out, "%s = %s\n", key, value);
+            if (fprintf(out, "%s = %s\n", key, value) < 0) {
+                write_err = 1;
+                break;
+            }
             updated = 1;
         }
         if (i < n_lines) {
-            fprintf(out, "%s\n", lines[i]);
+            if (fprintf(out, "%s\n", lines[i]) < 0) {
+                write_err = 1;
+                break;
+            }
         }
     }
-    if (!found_sec) {
+    if (!write_err && !found_sec) {
         if (n_lines > 0 && lines[n_lines - 1][0] != '\0') {
-            fputc('\n', out);
+            if (fputc('\n', out) == EOF) {
+                write_err = 1;
+            }
         }
-        fprintf(out, "[%s]\n%s = %s\n", section, key, value);
+        if (!write_err && fprintf(out, "[%s]\n%s = %s\n", section, key, value) < 0) {
+            write_err = 1;
+        }
     }
 
-    fclose(out);
-    for (size_t k = 0; k < n_lines; k++) free(lines[k]);
-    free(lines);
+    if (write_err) {
+        fclose(out);
+        unlinkat(dirfd, tmp_name, 0);
+        goto cleanup;
+    }
+    rc = safe_finish_replace_at(dirfd, tmp_name, filename, out);
 
-    if (rename(tmp_path, path) != 0) {
-        remove(tmp_path);
+cleanup:
+    for (size_t k = 0; k < n_lines; k++) {
+        free(lines[k]);
+    }
+    free(lines);
+    return rc;
+}
+
+int ppsspp_set_ini_key(const char *path, const char *section, const char *key,
+                       const char *value, int only_if_missing) {
+    char dir_path[1024];
+    const char *leaf = NULL;
+    if (split_parent_leaf(path, dir_path, sizeof(dir_path), &leaf) != 0) {
         return -1;
     }
-    return 0;
+    int dirfd = safe_open_dir_root(dir_path);
+    if (dirfd < 0) {
+        return -1;
+    }
+    int rc = set_ini_key_at(dirfd, leaf, section, key, value, only_if_missing);
+    close(dirfd);
+    return rc;
 }
 
 #define MAX_BINDINGS_PER_KEY 16
@@ -585,7 +763,15 @@ static int find_managed_ctrl(const char *key) {
     return -1;
 }
 
-int ppsspp_write_controls_ini(const char *path, const struct ppsspp_input_cfg *cfg) {
+static int write_ctrl_line(FILE *out, const char *key, const char *val) {
+    if (val && val[0]) {
+        return fprintf(out, "%s = %s\n", key, val) < 0 ? -1 : 0;
+    }
+    return fprintf(out, "%s =\n", key) < 0 ? -1 : 0;
+}
+
+static int write_controls_ini_at(int dirfd, const char *filename,
+                                 const struct ppsspp_input_cfg *cfg) {
     struct mapping_builder mbs[CTRL_IDX_COUNT];
     memset(mbs, 0, sizeof(mbs));
     struct used_codes used;
@@ -655,16 +841,20 @@ int ppsspp_write_controls_ini(const char *path, const struct ppsspp_input_cfg *c
         mb_add_code(&mbs[CTRL_IDX_FF], &used, "1-61");
     }
 
-    FILE *in = fopen(path, "rb");
-    char tmp_path[1200];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.new", path);
-    FILE *out = fopen(tmp_path, "wb");
-    if (!out) {
+    int open_err = 0;
+    FILE *in = safe_read_open_at(dirfd, filename, &open_err);
+    if (open_err) {
+        return -1;
+    }
+
+    char tmp_name[256];
+    FILE *out = NULL;
+    if (safe_create_tmp_at(dirfd, "controls_ini", tmp_name, sizeof(tmp_name), &out) != 0) {
         if (in) fclose(in);
         return -1;
     }
 
-    fwrite("\xEF\xBB\xBF", 1, 3, out);
+    int write_err = (fwrite("\xEF\xBB\xBF", 1, 3, out) != 3);
 
     int emitted[CTRL_IDX_COUNT];
     memset(emitted, 0, sizeof(emitted));
@@ -674,7 +864,7 @@ int ppsspp_write_controls_ini(const char *path, const struct ppsspp_input_cfg *c
     if (in) {
         char buf[4096];
         size_t idx = 0;
-        while (fgets(buf, sizeof(buf), in)) {
+        while (!write_err && fgets(buf, sizeof(buf), in)) {
             if (idx == 0 && (unsigned char)buf[0] == 0xEF &&
                 (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) {
                 memmove(buf, buf + 3, strlen(buf + 3) + 1);
@@ -691,16 +881,22 @@ int ppsspp_write_controls_ini(const char *path, const struct ppsspp_input_cfg *c
                 if (in_sec) {
                     for (int k = 0; k < CTRL_IDX_COUNT; k++) {
                         if (!emitted[k]) {
-                            if (mbs[k].val[0]) fprintf(out, "%s = %s\n", k_ppsspp_ctrl_names[k], mbs[k].val);
-                            else fprintf(out, "%s =\n", k_ppsspp_ctrl_names[k]);
+                            if (write_ctrl_line(out, k_ppsspp_ctrl_names[k], mbs[k].val) != 0) {
+                                write_err = 1;
+                                break;
+                            }
                             emitted[k] = 1;
                         }
                     }
+                    if (write_err) break;
                 }
                 trimmed[strlen(trimmed) - 1] = '\0';
                 in_sec = (strcmp(trimmed + 1, "ControlMapping") == 0);
                 if (in_sec) saw_sec = 1;
-                fprintf(out, "%s\n", buf);
+                if (fprintf(out, "%s\n", buf) < 0) {
+                    write_err = 1;
+                    break;
+                }
                 continue;
             }
             if (in_sec) {
@@ -711,67 +907,104 @@ int ppsspp_write_controls_ini(const char *path, const struct ppsspp_input_cfg *c
                     int m = find_managed_ctrl(trimmed);
                     if (m >= 0) {
                         if (!emitted[m]) {
-                            if (mbs[m].val[0]) fprintf(out, "%s = %s\n", k_ppsspp_ctrl_names[m], mbs[m].val);
-                            else fprintf(out, "%s =\n", k_ppsspp_ctrl_names[m]);
+                            if (write_ctrl_line(out, k_ppsspp_ctrl_names[m], mbs[m].val) != 0) {
+                                write_err = 1;
+                                break;
+                            }
                             emitted[m] = 1;
                         }
                         continue;
                     }
                 }
             }
-            fprintf(out, "%s\n", buf);
+            if (fprintf(out, "%s\n", buf) < 0) {
+                write_err = 1;
+                break;
+            }
         }
-        fclose(in);
+        int read_err = ferror(in) != 0;
+        if (fclose(in) != 0 || read_err) {
+            write_err = 1;
+        }
     }
 
-    if (!saw_sec) {
-        fprintf(out, "[ControlMapping]\n");
+    if (!write_err && !saw_sec) {
+        if (fprintf(out, "[ControlMapping]\n") < 0) {
+            write_err = 1;
+        }
     }
-    for (int k = 0; k < CTRL_IDX_COUNT; k++) {
+    for (int k = 0; !write_err && k < CTRL_IDX_COUNT; k++) {
         if (!emitted[k]) {
-            if (mbs[k].val[0]) fprintf(out, "%s = %s\n", k_ppsspp_ctrl_names[k], mbs[k].val);
-            else fprintf(out, "%s =\n", k_ppsspp_ctrl_names[k]);
+            if (write_ctrl_line(out, k_ppsspp_ctrl_names[k], mbs[k].val) != 0) {
+                write_err = 1;
+                break;
+            }
         }
     }
-    fclose(out);
 
-    if (rename(tmp_path, path) != 0) {
-        remove(tmp_path);
+    if (write_err) {
+        fclose(out);
+        unlinkat(dirfd, tmp_name, 0);
         return -1;
     }
-    return 0;
+    return safe_finish_replace_at(dirfd, tmp_name, filename, out);
+}
+
+int ppsspp_write_controls_ini(const char *path, const struct ppsspp_input_cfg *cfg) {
+    char dir_path[1024];
+    const char *leaf = NULL;
+    if (split_parent_leaf(path, dir_path, sizeof(dir_path), &leaf) != 0) {
+        return -1;
+    }
+    int dirfd = safe_open_dir_root(dir_path);
+    if (dirfd < 0) {
+        return -1;
+    }
+    int rc = write_controls_ini_at(dirfd, leaf, cfg);
+    close(dirfd);
+    return rc;
 }
 
 int ppsspp_apply_save_config(const char *save_dir, const char *browse_dir,
                              const char *gizlet_lang, const char *input_sh_text) {
-    char dir_buf[1200];
-    snprintf(dir_buf, sizeof(dir_buf), "%s/PSP/SYSTEM", save_dir);
-    if (mkdir_p(dir_buf, 0755) != 0) return -1;
-    snprintf(dir_buf, sizeof(dir_buf), "%s/PSP/SAVEDATA", save_dir);
-    if (mkdir_p(dir_buf, 0755) != 0) return -1;
-    snprintf(dir_buf, sizeof(dir_buf), "%s/PSP/PPSSPP_STATE", save_dir);
-    if (mkdir_p(dir_buf, 0755) != 0) return -1;
+    int save_fd = safe_open_dir_root(save_dir);
+    if (save_fd < 0) return -1;
+
+    int psp_fd = safe_mkdir_open_at(save_fd, "PSP");
+    close(save_fd);
+    if (psp_fd < 0) return -1;
+
+    int sys_fd = safe_mkdir_open_at(psp_fd, "SYSTEM");
+    int savedata_fd = safe_mkdir_open_at(psp_fd, "SAVEDATA");
+    int state_fd = safe_mkdir_open_at(psp_fd, "PPSSPP_STATE");
+    close(psp_fd);
+    if (savedata_fd >= 0) close(savedata_fd);
+    if (state_fd >= 0) close(state_fd);
+    if (sys_fd < 0 || savedata_fd < 0 || state_fd < 0) {
+        if (sys_fd >= 0) close(sys_fd);
+        return -1;
+    }
 
     struct ppsspp_input_cfg cfg;
     ppsspp_parse_input_sh(input_sh_text, &cfg);
-
-    char ini_path[1200];
-    char controls_path[1200];
-    snprintf(ini_path, sizeof(ini_path), "%s/PSP/SYSTEM/ppsspp.ini", save_dir);
-    snprintf(controls_path, sizeof(controls_path), "%s/PSP/SYSTEM/controls.ini", save_dir);
 
     const char *lang = ppsspp_lang_from_env(gizlet_lang);
     const char *button_pref = cfg.swap_ab ? "1" : "0";
     const char *browse = (browse_dir && browse_dir[0]) ? browse_dir : "/game/";
 
-    if (ppsspp_set_ini_key(ini_path, "General", "CheckForNewVersion", "False", 0) != 0) return -1;
-    if (ppsspp_set_ini_key(ini_path, "General", "Language", lang, 0) != 0) return -1;
-    if (ppsspp_set_ini_key(ini_path, "General", "CurrentDirectory", browse, 0) != 0) return -1;
-    if (ppsspp_set_ini_key(ini_path, "Graphics", "GraphicsBackend", "0 (OPENGL)", 1) != 0) return -1;
-    if (ppsspp_set_ini_key(ini_path, "Graphics", "InternalResolution", "1", 1) != 0) return -1;
-    if (ppsspp_set_ini_key(ini_path, "Graphics", "FullScreen", "True", 0) != 0) return -1;
-    if (ppsspp_set_ini_key(ini_path, "SystemParam", "ButtonPreference", button_pref, 0) != 0) return -1;
-    if (ppsspp_set_ini_key(ini_path, "Control", "AnalogDeadzone", cfg.deadzone, 0) != 0) return -1;
+    int rc = -1;
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "General", "CheckForNewVersion", "False", 0) != 0) goto out;
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "General", "Language", lang, 0) != 0) goto out;
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "General", "CurrentDirectory", browse, 0) != 0) goto out;
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "GraphicsBackend", "0 (OPENGL)", 1) != 0) goto out;
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "InternalResolution", "1", 1) != 0) goto out;
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "FullScreen", "True", 0) != 0) goto out;
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "SystemParam", "ButtonPreference", button_pref, 0) != 0) goto out;
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "Control", "AnalogDeadzone", cfg.deadzone, 0) != 0) goto out;
 
-    return ppsspp_write_controls_ini(controls_path, &cfg);
+    rc = write_controls_ini_at(sys_fd, "controls.ini", &cfg);
+
+out:
+    close(sys_fd);
+    return rc;
 }

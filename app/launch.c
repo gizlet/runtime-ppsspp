@@ -5,17 +5,18 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ftw.h>
 #include <grp.h>
 #include <libgen.h>
 #include <limits.h>
 #include <linux/loop.h>
 #include <linux/prctl.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -24,6 +25,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MS_NOSYMFOLLOW
@@ -31,13 +33,25 @@
 #endif
 
 static volatile sig_atomic_t g_child_pid = -1;
+static volatile sig_atomic_t g_pid1_term_sig = 0;
+static int g_wake_write_fd = -1;
 
 static void forward_signal(int sig) {
     pid_t pid = g_child_pid;
     if (pid > 0) {
         kill(pid, sig);
-    } else if (getpid() == 1) {
-        _exit(128 + sig);
+    }
+}
+
+static void pid1_signal_handler(int sig) {
+    if (sig != SIGCHLD && g_pid1_term_sig == 0) {
+        g_pid1_term_sig = sig;
+    }
+    if (g_wake_write_fd >= 0) {
+        int saved = errno;
+        ssize_t r = write(g_wake_write_fd, "w", 1);
+        (void)r;
+        errno = saved;
     }
 }
 
@@ -51,6 +65,18 @@ static void install_signal_forwarders(void) {
     sigaction(SIGHUP, &sa, NULL);
 }
 
+static void install_pid1_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = pid1_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sa.sa_flags = SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &sa, NULL);
+}
+
 static void reset_signal_handlers(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -59,6 +85,7 @@ static void reset_signal_handlers(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGCHLD, &sa, NULL);
 }
 
 static void set_term_signals_blocked(int blocked, sigset_t *oldset) {
@@ -67,7 +94,25 @@ static void set_term_signals_blocked(int blocked, sigset_t *oldset) {
     sigaddset(&set, SIGTERM);
     sigaddset(&set, SIGINT);
     sigaddset(&set, SIGHUP);
+    sigaddset(&set, SIGCHLD);
     sigprocmask(blocked ? SIG_BLOCK : SIG_UNBLOCK, &set, oldset);
+}
+
+static int parent_pipe_closed(int death_read_fd) {
+    struct pollfd pfd;
+    pfd.fd = death_read_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int r = poll(&pfd, 1, 0);
+    return (r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLIN))) ? 1 : 0;
+}
+
+static long long monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
 }
 
 static int mkdir_p(const char *path, mode_t mode) {
@@ -404,14 +449,74 @@ static int valid_rel_entry(const char *entry) {
     return 1;
 }
 
-static int chown_nobody_cb(const char *fpath, const struct stat *sb, int typeflag, struct FTW *ftwbuf) {
-    (void)sb;
-    (void)typeflag;
-    (void)ftwbuf;
-    if (lchown(fpath, 65534, 65534) != 0) {
+static int chown_tree_safe_fd(int dirfd, uid_t uid, gid_t gid, int depth) {
+    if (depth > 32) {
+        errno = ELOOP;
         return -1;
     }
+    struct stat dir_st;
+    if (fstat(dirfd, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    if ((dir_st.st_uid != uid || dir_st.st_gid != gid) && fchown(dirfd, uid, gid) != 0) {
+        return -1;
+    }
+    int list_fd = dup(dirfd);
+    if (list_fd < 0) {
+        return -1;
+    }
+    DIR *d = fdopendir(list_fd);
+    if (!d) {
+        close(list_fd);
+        return -1;
+    }
+    rewinddir(d);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        struct stat st;
+        if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            closedir(d);
+            return -1;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            /* Never follow or dereference symlinks; leave symlink targets untouched. */
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            int sub_fd = openat(dirfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub_fd < 0) {
+                closedir(d);
+                return -1;
+            }
+            int rc = chown_tree_safe_fd(sub_fd, uid, gid, depth + 1);
+            close(sub_fd);
+            if (rc != 0) {
+                closedir(d);
+                return -1;
+            }
+        } else if (st.st_uid != uid || st.st_gid != gid) {
+            if (fchownat(dirfd, de->d_name, uid, gid, AT_SYMLINK_NOFOLLOW) != 0) {
+                closedir(d);
+                return -1;
+            }
+        }
+    }
+    closedir(d);
     return 0;
+}
+
+static int chown_save_nobody(const char *save_mount) {
+    int save_fd = open(save_mount, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (save_fd < 0) {
+        return -1;
+    }
+    int rc = chown_tree_safe_fd(save_fd, 65534, 65534, 0);
+    close(save_fd);
+    return rc;
 }
 
 static int is_id_mapped(const char *map_path, unsigned long target_id) {
@@ -495,6 +600,80 @@ static int wait_child_forwarding(pid_t pid) {
         return 128 + WTERMSIG(status);
     }
     return 1;
+}
+
+static void drain_fd(int fd) {
+    char buf[64];
+    while (read(fd, buf, sizeof(buf)) > 0) {}
+}
+
+static int exit_code_from_wait_status(int status) {
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
+}
+
+static int wait_init_monitoring(pid_t app_pid, int death_read_fd, int wake_read_fd) {
+    int shutting_down = 0;
+    int shutdown_sig = 0;
+    long long kill_deadline_ms = 0;
+
+    for (;;) {
+        drain_fd(wake_read_fd);
+
+        int status = 0;
+        pid_t wp = waitpid(app_pid, &status, WNOHANG);
+        if (wp == app_pid) {
+            return shutting_down ? (128 + shutdown_sig) : exit_code_from_wait_status(status);
+        }
+        if (wp < 0 && errno != EINTR) {
+            return shutting_down ? (128 + shutdown_sig) : 1;
+        }
+
+        if (!shutting_down) {
+            int pdead = parent_pipe_closed(death_read_fd);
+            int sig = g_pid1_term_sig;
+            if (pdead || sig != 0) {
+                shutting_down = 1;
+                shutdown_sig = (sig != 0) ? sig : SIGTERM;
+                kill(app_pid, shutdown_sig);
+                kill_deadline_ms = monotonic_ms() + 2000LL;
+                continue;
+            }
+        } else {
+            long long now = monotonic_ms();
+            if (now >= kill_deadline_ms) {
+                kill(app_pid, SIGKILL);
+                kill(-1, SIGKILL);
+                while (waitpid(app_pid, &status, 0) < 0 && errno == EINTR) {}
+                return 128 + shutdown_sig;
+            }
+        }
+
+        struct pollfd pfds[2];
+        pfds[0].fd = wake_read_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = death_read_fd;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+
+        int timeout_ms = -1;
+        nfds_t nfds = shutting_down ? 1 : 2;
+        if (shutting_down) {
+            long long rem = kill_deadline_ms - monotonic_ms();
+            timeout_ms = (rem > 0) ? (int)rem : 0;
+        }
+        int pr = poll(pfds, nfds, timeout_ms);
+        if (pr < 0 && errno != EINTR) {
+            kill(app_pid, SIGKILL);
+            return 128 + (shutdown_sig ? shutdown_sig : SIGTERM);
+        }
+    }
 }
 
 static void usage(FILE *out) {
@@ -698,6 +877,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int death_pipe[2];
+    if (pipe2(death_pipe, O_CLOEXEC) != 0) {
+        perror("launch: pipe2 death");
+        rmdir(stage);
+        free(input_sh);
+        return 1;
+    }
+
     install_signal_forwarders();
     set_term_signals_blocked(1, NULL);
 
@@ -705,22 +892,39 @@ int main(int argc, char **argv) {
     if (pid1 < 0) {
         perror("launch: fork pid1");
         set_term_signals_blocked(0, NULL);
+        close(death_pipe[0]);
+        close(death_pipe[1]);
         rmdir(stage);
         free(input_sh);
         return 1;
     }
 
     if (pid1 > 0) {
+        close(death_pipe[0]);
         g_child_pid = pid1;
         set_term_signals_blocked(0, NULL);
         int rc = wait_child_forwarding(pid1);
+        close(death_pipe[1]);
         rmdir(stage);
         free(input_sh);
         return rc;
     }
 
+    close(death_pipe[1]);
     g_child_pid = -1;
+
+    int wake_pipe[2];
+    if (pipe2(wake_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        perror("launch: pipe2 wake");
+        return 1;
+    }
+    g_wake_write_fd = wake_pipe[1];
+    install_pid1_handlers();
+    prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
     set_term_signals_blocked(0, NULL);
+    if (parent_pipe_closed(death_pipe[0]) || g_pid1_term_sig != 0) {
+        return 143;
+    }
 
     /* Inside PID 1 of the private PID + mount namespace. */
     if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
@@ -849,24 +1053,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Configure Memory Stick (/save/PSP/SYSTEM/{ppsspp.ini, controls.ini}). */
-    if (ppsspp_apply_save_config(save_dst, "/game/", lang_env, input_sh) != 0) {
-        fprintf(stderr, "launch: failed to write PPSSPP config inside --save\n");
-        return 1;
-    }
-    if (drop_nobody) {
-        if (nftw(save_dst, chown_nobody_cb, 16, FTW_PHYS) != 0) {
-            perror("launch: chown save");
-            return 1;
-        }
-    }
-
     if (chdir(root_dir) != 0 || syscall(SYS_pivot_root, ".", ".") != 0 || umount2(".", MNT_DETACH) != 0) {
         perror("launch: pivot_root");
         return 1;
     }
+    if (parent_pipe_closed(death_pipe[0]) || g_pid1_term_sig != 0) {
+        return 143;
+    }
 
-    /* Fork PPSSPPSDL so PID 1 handles SIGTERM/SIGINT cleanly instead of kernel ignoring them. */
+    /* Fork app child so PID 1 handles SIGTERM/SIGINT and outer launcher death cleanly. */
     set_term_signals_blocked(1, NULL);
     pid_t app_pid = fork();
     if (app_pid < 0) {
@@ -874,15 +1069,23 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (app_pid > 0) {
-        g_child_pid = app_pid;
         set_term_signals_blocked(0, NULL);
-        return wait_child_forwarding(app_pid);
+        return wait_init_monitoring(app_pid, death_pipe[0], wake_pipe[0]);
     }
 
+    close(death_pipe[0]);
+    close(wake_pipe[0]);
+    close(wake_pipe[1]);
+    g_wake_write_fd = -1;
     reset_signal_handlers();
     set_term_signals_blocked(0, NULL);
+    prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
 
     if (drop_nobody) {
+        if (chown_save_nobody("/save") != 0) {
+            perror("launch: chown /save");
+            _exit(1);
+        }
         if (setgroups(n_dev_groups, dev_groups) != 0) {
             perror("launch: setgroups");
             _exit(1);
@@ -893,7 +1096,12 @@ int main(int argc, char **argv) {
         }
     }
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
+
+    /* Configure Memory Stick inside isolated /save after privilege dropping. */
+    if (ppsspp_apply_save_config("/save", "/game/", lang_env, input_sh) != 0) {
+        fprintf(stderr, "launch: failed to write PPSSPP config inside /save\n");
+        _exit(1);
+    }
 
     char rom_path[PATH_MAX + 32];
     snprintf(rom_path, sizeof(rom_path), "/game/%s", entry_arg);
@@ -954,6 +1162,11 @@ int main(int argc, char **argv) {
         _exit(0);
     }
     if (dry_run_env && strcmp(dry_run_env, "sleep") == 0) {
+        int lock_fd = open("/save/.sleep.lock", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+        if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+            perror("launch: flock /save/.sleep.lock");
+            _exit(1);
+        }
         printf("SLEEPING pid=%d\n", (int)getpid());
         fflush(stdout);
         for (;;) {

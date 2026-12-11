@@ -20,6 +20,12 @@ forky_cc_binary(
     sysroot = "//runtime:forky_sysroot",
 )
 
+filegroup(
+    name = "launch_relink",
+    srcs = [":launch"],
+    output_group = "relink",
+)
+
 cc_test(
     name = "ppsspp_cfg_test",
     srcs = [

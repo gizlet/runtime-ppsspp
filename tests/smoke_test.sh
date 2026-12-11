@@ -220,6 +220,55 @@ grep -q 'Circle = 10-190,1-67,1-38' "$FAKE_SAVE/PSP/SYSTEM/controls.ini" || { ec
 grep -q 'Pause = 10-4034,1-54,10-4,1-111' "$FAKE_SAVE/PSP/SYSTEM/controls.ini" || { echo "FAIL: Pause controls mismatch" >&2; exit 1; }
 grep -q 'Fast-forward = 10-4036,1-31,1-61' "$FAKE_SAVE/PSP/SYSTEM/controls.ini" || { echo "FAIL: Fast-forward controls mismatch" >&2; exit 1; }
 
+# Verify symlink safety inside --save against crafted ppsspp.ini.new, ppsspp.ini, and PSP/SYSTEM symlinks.
+HOST_VICTIM=/tmp/host-victim-file
+HOST_VICTIM_DIR=/tmp/host-victim-dir
+SYM_SAVE=/tmp/fake-save-sym
+rm -rf "$HOST_VICTIM" "$HOST_VICTIM_DIR" "$SYM_SAVE"
+printf 'UNCHANGED_HOST_FILE' > "$HOST_VICTIM"
+mkdir -p "$HOST_VICTIM_DIR" "$SYM_SAVE/PSP/SYSTEM"
+ln -s "$HOST_VICTIM" "$SYM_SAVE/PSP/SYSTEM/ppsspp.ini.new"
+PATH="$FAKE_BIN:$PATH" \
+GIZLET_RUNNER_ROOT="$RT" \
+GIZLET_RUNTIME_1="$MOCK_RT1" \
+GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$SYM_SAVE" >/dev/null
+[ "$(cat "$HOST_VICTIM")" = "UNCHANGED_HOST_FILE" ] || {
+    echo "FAIL: ppsspp.ini.new symlink overwrote host victim file!" >&2
+    exit 1
+}
+
+rm -f "$SYM_SAVE/PSP/SYSTEM/ppsspp.ini"
+ln -s "$HOST_VICTIM" "$SYM_SAVE/PSP/SYSTEM/ppsspp.ini"
+if PATH="$FAKE_BIN:$PATH" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$SYM_SAVE" 2>/dev/null; then
+    echo "FAIL: launch accepted symlinked ppsspp.ini" >&2
+    exit 1
+fi
+[ "$(cat "$HOST_VICTIM")" = "UNCHANGED_HOST_FILE" ] || {
+    echo "FAIL: symlinked ppsspp.ini modified host victim file!" >&2
+    exit 1
+}
+
+rm -rf "$SYM_SAVE/PSP/SYSTEM"
+ln -s "$HOST_VICTIM_DIR" "$SYM_SAVE/PSP/SYSTEM"
+if PATH="$FAKE_BIN:$PATH" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$SYM_SAVE" 2>/dev/null; then
+    echo "FAIL: launch accepted symlinked PSP/SYSTEM" >&2
+    exit 1
+fi
+[ ! -e "$HOST_VICTIM_DIR/ppsspp.ini" ] || {
+    echo "FAIL: symlinked PSP/SYSTEM wrote inside host victim dir!" >&2
+    exit 1
+}
+echo "PASS: crafted --save symlink defense (ppsspp.ini.new, ppsspp.ini, PSP/SYSTEM)"
+
 # Verify SIGTERM forwarding & clean exit.
 PATH="$FAKE_BIN:$PATH" \
 GIZLET_RUNNER_ROOT="$RT" \
@@ -243,7 +292,52 @@ if [ "$sig_rc" -eq 0 ]; then
     echo "FAIL: expected non-zero exit status after SIGTERM, got 0" >&2
     exit 1
 fi
-echo "PASS: bin/launch container, Memory Stick isolation, gizlet input resolve, and SIGTERM cleanup (rc=$sig_rc)"
+
+# Verify SIGKILL on outer launcher still terminates namespace init & app child cleanly.
+KILL_SAVE=/tmp/fake-save-kill
+rm -rf "$KILL_SAVE"
+mkdir -p "$KILL_SAVE"
+PATH="$FAKE_BIN:$PATH" \
+GIZLET_RUNNER_ROOT="$RT" \
+GIZLET_RUNTIME_1="$MOCK_RT1" \
+GIZLET_PPSSPP_DRY_RUN=sleep \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$KILL_SAVE" > /tmp/kill.log 2>&1 &
+kill_pid=$!
+for _ in $(seq 1 50); do
+    if grep -q 'SLEEPING pid=' /tmp/kill.log 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
+done
+grep -q 'SLEEPING pid=' /tmp/kill.log || { cat /tmp/kill.log >&2; echo "FAIL: kill-test child never started" >&2; exit 1; }
+kill -KILL "$kill_pid"
+set +e
+wait "$kill_pid"
+set -e
+lock_released=0
+for _ in $(seq 1 40); do
+    if python3 - "$KILL_SAVE/.sleep.lock" <<'PY'
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    sys.exit(0)
+except BlockingIOError:
+    sys.exit(1)
+finally:
+    os.close(fd)
+PY
+    then
+        lock_released=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$lock_released" -ne 1 ]; then
+    echo "FAIL: namespace init / app child survived outer SIGKILL" >&2
+    exit 1
+fi
+echo "PASS: bin/launch container, Memory Stick isolation, gizlet input resolve, SIGTERM cleanup (rc=$sig_rc), and SIGKILL child cleanup"
 
 # Also verify path-traversal rejection and missing arg errors.
 if "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=../etc/passwd --save="$FAKE_SAVE" 2>/dev/null; then
