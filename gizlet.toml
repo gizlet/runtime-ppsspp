@@ -1,6 +1,6 @@
 id = "io.gizlet.runtime-ppsspp"
 name = "PPSSPP Runtime"
-version = "2.0.0"
+version = "2.0.1"
 kind = "runtime"
 runtime = 1
 license = "GPL-2.0-or-later"
