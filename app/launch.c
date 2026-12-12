@@ -208,6 +208,44 @@ static int setup_userns_maps(uid_t uid, gid_t gid) {
     return 0;
 }
 
+static int is_initial_uid_map(const char *map) {
+    unsigned long a = 0, b = 0, c = 0;
+    char extra = '\0';
+    return sscanf(map, " %lu %lu %lu %c", &a, &b, &c, &extra) == 3 &&
+           a == 0 && b == 0 && c == 4294967295UL;
+}
+
+static int is_in_user_namespace(void) {
+    FILE *f = fopen("/proc/self/uid_map", "re");
+    if (!f) {
+        return 0;
+    }
+    char buf[256] = "";
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return !is_initial_uid_map(buf);
+}
+
+static void unescape_mountinfo_path(const char *raw, char *out, size_t out_cap) {
+    size_t oi = 0;
+    for (size_t i = 0; raw[i] && oi + 1 < out_cap; i++) {
+        if (raw[i] == '\\' &&
+            raw[i + 1] >= '0' && raw[i + 1] <= '3' &&
+            raw[i + 2] >= '0' && raw[i + 2] <= '7' &&
+            raw[i + 3] >= '0' && raw[i + 3] <= '7') {
+            unsigned int v = (unsigned int)((raw[i + 1] - '0') << 6) |
+                             (unsigned int)((raw[i + 2] - '0') << 3) |
+                             (unsigned int)(raw[i + 3] - '0');
+            out[oi++] = (char)v;
+            i += 3;
+        } else {
+            out[oi++] = raw[i];
+        }
+    }
+    out[oi] = '\0';
+}
+
 /* Parse /proc/self/mountinfo to find locked VFS flags for a mount target. */
 static unsigned long parse_mount_flags_for(const char *target, int *already_ro) {
     FILE *f = fopen("/proc/self/mountinfo", "re");
@@ -227,22 +265,31 @@ static unsigned long parse_mount_flags_for(const char *target, int *already_ro) 
             fields[n++] = tok;
             tok = strtok_r(NULL, " \t\n", &saveptr);
         }
-        if (n >= 6 && strcmp(fields[4], target) == 0) {
-            found = 1;
-            *already_ro = 0;
-            best_flags = 0;
-            char opts[512];
-            snprintf(opts, sizeof(opts), "%s", fields[5]);
-            char *opt_save = NULL;
-            for (char *o = strtok_r(opts, ",", &opt_save); o; o = strtok_r(NULL, ",", &opt_save)) {
-                if (strcmp(o, "ro") == 0) *already_ro = 1;
-                else if (strcmp(o, "nosuid") == 0) best_flags |= MS_NOSUID;
-                else if (strcmp(o, "nodev") == 0) best_flags |= MS_NODEV;
-                else if (strcmp(o, "noexec") == 0) best_flags |= MS_NOEXEC;
-                else if (strcmp(o, "nosymfollow") == 0) best_flags |= MS_NOSYMFOLLOW;
-                else if (strcmp(o, "noatime") == 0) best_flags |= MS_NOATIME;
-                else if (strcmp(o, "nodiratime") == 0) best_flags |= MS_NODIRATIME;
-                else if (strcmp(o, "relatime") == 0) best_flags |= MS_RELATIME;
+        if (n >= 6) {
+            char mp[PATH_MAX];
+            unescape_mountinfo_path(fields[4], mp, sizeof(mp));
+            if (strcmp(mp, target) == 0) {
+                found = 1;
+                *already_ro = 0;
+                best_flags = 0;
+                int has_noatime = 0;
+                int has_relatime = 0;
+                char opts[512];
+                snprintf(opts, sizeof(opts), "%s", fields[5]);
+                char *opt_save = NULL;
+                for (char *o = strtok_r(opts, ",", &opt_save); o; o = strtok_r(NULL, ",", &opt_save)) {
+                    if (strcmp(o, "ro") == 0) *already_ro = 1;
+                    else if (strcmp(o, "nosuid") == 0) best_flags |= MS_NOSUID;
+                    else if (strcmp(o, "nodev") == 0) best_flags |= MS_NODEV;
+                    else if (strcmp(o, "noexec") == 0) best_flags |= MS_NOEXEC;
+                    else if (strcmp(o, "nosymfollow") == 0) best_flags |= MS_NOSYMFOLLOW;
+                    else if (strcmp(o, "noatime") == 0) { best_flags |= MS_NOATIME; has_noatime = 1; }
+                    else if (strcmp(o, "nodiratime") == 0) best_flags |= MS_NODIRATIME;
+                    else if (strcmp(o, "relatime") == 0) { best_flags |= MS_RELATIME; has_relatime = 1; }
+                }
+                if (!has_noatime && !has_relatime) {
+                    best_flags |= MS_STRICTATIME;
+                }
             }
         }
     }
@@ -250,12 +297,16 @@ static unsigned long parse_mount_flags_for(const char *target, int *already_ro) 
     return found ? best_flags : 0;
 }
 
-static int remount_ro(const char *target, unsigned long extra_flags) {
+static int remount_ro(const char *target, unsigned long extra_flags,
+                      int in_userns, int allow_eperm) {
     int already_ro = 0;
     unsigned long locked = parse_mount_flags_for(target, &already_ro);
     unsigned long flags = MS_REMOUNT | MS_BIND | MS_RDONLY | locked | extra_flags;
     if (mount(NULL, target, NULL, flags, NULL) != 0) {
         if (already_ro) {
+            return 0;
+        }
+        if (in_userns && allow_eperm && (errno == EPERM || errno == EACCES)) {
             return 0;
         }
         return -1;
@@ -277,7 +328,19 @@ static void str_list_free(struct str_list *list) {
     list->count = 0;
 }
 
-static int bind_ro_recursive(const char *src, const char *dst, unsigned long extra_flags) {
+static int cmp_str_len_desc(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    size_t la = strlen(sa);
+    size_t lb = strlen(sb);
+    if (la != lb) {
+        return (lb > la) ? 1 : -1;
+    }
+    return strcmp(sb, sa);
+}
+
+static int bind_ro_recursive(const char *src, const char *dst, unsigned long extra_flags,
+                             int in_userns, int allow_target_eperm) {
     if (mount(src, dst, NULL, MS_BIND | MS_REC, NULL) != 0) {
         return -1;
     }
@@ -296,13 +359,35 @@ static int bind_ro_recursive(const char *src, const char *dst, unsigned long ext
                 tok = strtok_r(NULL, " \t\n", &saveptr);
             }
             if (n >= 5) {
-                const char *mp = fields[4];
+                char mp[PATH_MAX];
+                unescape_mountinfo_path(fields[4], mp, sizeof(mp));
                 if (strcmp(mp, dst) == 0 ||
                     (strncmp(mp, dst, dst_len) == 0 && mp[dst_len] == '/')) {
-                    char **next = realloc(targets.items, (targets.count + 1) * sizeof(char *));
-                    if (next) {
+                    int seen = 0;
+                    for (size_t i = 0; i < targets.count; i++) {
+                        if (strcmp(targets.items[i], mp) == 0) {
+                            seen = 1;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        char *dup = strdup(mp);
+                        if (!dup) {
+                            fclose(f);
+                            str_list_free(&targets);
+                            errno = ENOMEM;
+                            return -1;
+                        }
+                        char **next = realloc(targets.items, (targets.count + 1) * sizeof(char *));
+                        if (!next) {
+                            free(dup);
+                            fclose(f);
+                            str_list_free(&targets);
+                            errno = ENOMEM;
+                            return -1;
+                        }
                         targets.items = next;
-                        targets.items[targets.count++] = strdup(mp);
+                        targets.items[targets.count++] = dup;
                     }
                 }
             }
@@ -310,12 +395,15 @@ static int bind_ro_recursive(const char *src, const char *dst, unsigned long ext
         fclose(f);
     }
     if (targets.count == 0) {
-        int rc = remount_ro(dst, extra_flags);
+        int rc = remount_ro(dst, extra_flags, in_userns, allow_target_eperm);
         str_list_free(&targets);
         return rc;
     }
+    qsort(targets.items, targets.count, sizeof(char *), cmp_str_len_desc);
     for (size_t i = 0; i < targets.count; i++) {
-        if (remount_ro(targets.items[i], extra_flags) != 0) {
+        int is_submount = (strcmp(targets.items[i], dst) != 0);
+        if (remount_ro(targets.items[i], extra_flags, in_userns,
+                       allow_target_eperm || is_submount) != 0) {
             str_list_free(&targets);
             return -1;
         }
@@ -848,11 +936,42 @@ int main(int argc, char **argv) {
         collect_dev_groups("/dev/snd", dev_groups, &n_dev_groups, 32);
     }
 
+    char stage_base[PATH_MAX] = "";
+    const char *stage_cands[4] = {
+        getenv("XDG_RUNTIME_DIR"),
+        getenv("TMPDIR"),
+        "/tmp",
+        "/var/tmp",
+    };
+    size_t save_len = strlen(save_real);
+    size_t dir_len = strlen(dir_real);
+    for (size_t i = 0; i < 4; i++) {
+        const char *cand = stage_cands[i];
+        struct stat st;
+        if (!cand || !cand[0] || stat(cand, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            access(cand, W_OK | X_OK) != 0) {
+            continue;
+        }
+        char resolved_base[PATH_MAX];
+        if (!realpath(cand, resolved_base)) {
+            continue;
+        }
+        int in_save = (strcmp(resolved_base, save_real) == 0 ||
+                       (strncmp(resolved_base, save_real, save_len) == 0 && resolved_base[save_len] == '/'));
+        int in_dir = (strcmp(resolved_base, dir_real) == 0 ||
+                      (strncmp(resolved_base, dir_real, dir_len) == 0 && resolved_base[dir_len] == '/'));
+        if (in_save || in_dir) {
+            continue;
+        }
+        snprintf(stage_base, sizeof(stage_base), "%s", resolved_base);
+        break;
+    }
+    if (!stage_base[0]) {
+        fprintf(stderr, "launch: cannot find writable staging directory outside --save/--dir\n");
+        free(input_sh);
+        return 1;
+    }
     char stage_tmpl[PATH_MAX];
-    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
-    const char *stage_base = (xdg_rt && xdg_rt[0] && access(xdg_rt, W_OK | X_OK) == 0)
-        ? xdg_rt
-        : ((access("/tmp", W_OK | X_OK) == 0) ? "/tmp" : "/var/tmp");
     snprintf(stage_tmpl, sizeof(stage_tmpl), "%s/.ppsspp-launch-XXXXXX", stage_base);
     char *stage = mkdtemp(stage_tmpl);
     if (!stage) {
@@ -861,6 +980,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int in_userns = (!is_root) || is_in_user_namespace();
     int ns_flags = CLONE_NEWPID;
     if (!is_root) {
         ns_flags |= CLONE_NEWUSER;
@@ -951,7 +1071,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     } else {
-        if (bind_ro_recursive(runner_root_real, root_dir, 0) != 0) {
+        if (bind_ro_recursive(runner_root_real, root_dir, 0, in_userns, 0) != 0) {
             perror("launch: bind runner root");
             return 1;
         }
@@ -976,7 +1096,7 @@ int main(int argc, char **argv) {
     }
 
     snprintf(p, sizeof(p), "%s/sys", root_dir);
-    if (access("/sys", F_OK) == 0 && bind_ro_recursive("/sys", p, MS_NOSUID | MS_NODEV | MS_NOEXEC) != 0) {
+    if (access("/sys", F_OK) == 0 && bind_ro_recursive("/sys", p, MS_NOSUID | MS_NODEV | MS_NOEXEC, in_userns, 1) != 0) {
         /* Proceed if sysfs cannot be bound in a restricted container. */
     }
 
@@ -1004,14 +1124,14 @@ int main(int argc, char **argv) {
             unsigned long locked = 0;
             int ro = 0;
             locked = parse_mount_flags_for(p, &ro);
-            mount(NULL, p, NULL, MS_REMOUNT | MS_BIND | locked | MS_NOSUID | MS_NOEXEC, NULL);
+            mount(NULL, p, NULL, MS_REMOUNT | MS_BIND | (ro ? MS_RDONLY : 0UL) | locked | MS_NOSUID | MS_NOEXEC, NULL);
         }
     }
 
     /* Bind Runtime 1 and map /lib/ld-linux-aarch64.so.1 -> Runtime 1 loader. */
     char rt1_dst[PATH_MAX + 64];
     snprintf(rt1_dst, sizeof(rt1_dst), "%s/data/device/runtime/1", root_dir);
-    if (bind_ro_recursive(runtime1_real, rt1_dst, 0) != 0) {
+    if (bind_ro_recursive(runtime1_real, rt1_dst, 0, in_userns, 0) != 0) {
         perror("launch: bind Runtime 1");
         return 1;
     }
@@ -1046,7 +1166,7 @@ int main(int argc, char **argv) {
     /* Bind --dir read-only at /game and --save read-write at /save. */
     char game_dst[PATH_MAX + 32];
     snprintf(game_dst, sizeof(game_dst), "%s/game", root_dir);
-    if (bind_ro_recursive(dir_real, game_dst, MS_NOSUID | MS_NODEV) != 0) {
+    if (bind_ro_recursive(dir_real, game_dst, MS_NOSUID | MS_NODEV, in_userns, 0) != 0) {
         perror("launch: bind --dir read-only");
         return 1;
     }
