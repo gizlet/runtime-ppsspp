@@ -197,26 +197,80 @@ if [ -n "$(ls -A "$STAGE_CHECK")" ]; then
     exit 1
 fi
 
-if [ "$(id -u)" -eq 0 ] && [ "${KRUN_BACKEND:-}" != namespace ]; then
-    USER_SAVE=/tmp/fake-save-user
-    rm -rf "$USER_SAVE"
-    mkdir -p "$USER_SAVE"
-    chown -R 65534:65534 "$USER_SAVE"
-    chmod -R a+rX "$RT" "$MOCK_RT1" "$FAKE_GAME" "$FAKE_BIN"
-    user_out=$(PATH="$FAKE_BIN:$PATH" \
-        GIZLET_RUNNER_ROOT="$RT" \
-        GIZLET_RUNTIME_1="$MOCK_RT1" \
-        GIZLET_LANG=en_US \
-        GIZLET_PPSSPP_DRY_RUN=1 \
-        python3 -c 'import os, sys; os.setgid(65534); os.setuid(65534); os.execv(sys.argv[1], sys.argv[1:])' \
-        "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$USER_SAVE")
-    echo "  launch userns dry-run: $user_out"
-    printf '%s\n' "$user_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso ld_ok=1 rt1_ok=1 game_ro=1' || {
-        echo "FAIL: unexpected userns dry-run output: $user_out" >&2
-        exit 1
-    }
-    [ -f "$USER_SAVE/PSP/SYSTEM/ppsspp.ini" ] || { echo "FAIL: missing userns ppsspp.ini" >&2; exit 1; }
+USER_SAVE=/tmp/fake-save-user
+SPACE_GAME="/tmp/My PSP Game"
+rm -rf "$USER_SAVE" "$SPACE_GAME"
+mkdir -p "$USER_SAVE" "$SPACE_GAME"
+NOATIME_CLEANUP=0
+cleanup_space_mount() {
+    if [ "$NOATIME_CLEANUP" -eq 1 ]; then
+        umount "$SPACE_GAME" 2>/dev/null || true
+        NOATIME_CLEANUP=0
+    fi
+}
+trap cleanup_space_mount EXIT
+if mount -t tmpfs -o mode=0755,noatime,nodiratime tmpfs "$SPACE_GAME" 2>/dev/null; then
+    NOATIME_CLEANUP=1
 fi
+: > "$SPACE_GAME/test.iso"
+chmod -R a+rX "$RT" "$MOCK_RT1" "$FAKE_GAME" "$FAKE_BIN" "$SPACE_GAME"
+user_out=$(python3 - "$FAKE_BIN:$PATH" "$RT" "$MOCK_RT1" "$SPACE_GAME" "$USER_SAVE" <<'PY'
+import ctypes, os, pathlib, subprocess, sys
+
+path_env, rt, rt1, game_dir, save_dir = sys.argv[1:]
+uid_map = pathlib.Path("/proc/self/uid_map").read_text(encoding="utf-8").split()
+in_initial_userns = (os.geteuid() == 0 and uid_map == ["0", "0", "4294967295"])
+drop_uid = 20001 if in_initial_userns else None
+
+if drop_uid is not None:
+    os.chown(save_dir, drop_uid, drop_uid)
+    os.chmod(save_dir, 0o700)
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+PR_SET_NO_NEW_PRIVS = 38
+
+def preexec():
+    if drop_uid is not None:
+        os.setgid(drop_uid)
+        os.setuid(drop_uid)
+    os.umask(0o007)
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+env = {
+    "PATH": path_env,
+    "HOME": "/nonexistent-host-home",
+    "XDG_RUNTIME_DIR": "/nonexistent-xdg-runtime",
+    "TMPDIR": "/nonexistent-host-tmpdir",
+    "GIZLET_RUNNER_ROOT": rt,
+    "GIZLET_RUNTIME_1": rt1,
+    "GIZLET_LANG": "en_US",
+    "GIZLET_PPSSPP_DRY_RUN": "1",
+}
+res = subprocess.run(
+    [os.path.join(rt, "bin/launch"), "run", f"--dir={game_dir}", "--entry=test.iso", f"--save={save_dir}"],
+    env=env,
+    preexec_fn=preexec,
+    capture_output=True,
+    text=True,
+)
+if res.returncode != 0:
+    sys.stderr.write(res.stdout + res.stderr)
+    raise SystemExit(f"unprivileged PPSSPP launch failed with {res.returncode}")
+ini = pathlib.Path(save_dir) / "PSP" / "SYSTEM" / "ppsspp.ini"
+assert ini.is_file(), "missing userns ppsspp.ini"
+if drop_uid is not None:
+    assert os.stat(ini).st_uid == drop_uid, f"expected uid {drop_uid}, got {os.stat(ini).st_uid}"
+print(res.stdout.strip())
+PY
+)
+cleanup_space_mount
+echo "  launch unprivileged (UID 20001 / NoNewPrivs=1 / space+noatime) dry-run: $user_out"
+printf '%s\n' "$user_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso ld_ok=1 rt1_ok=1 game_ro=1' || {
+    echo "FAIL: unexpected userns dry-run output: $user_out" >&2
+    exit 1
+}
 
 [ -d "$FAKE_SAVE/PSP/SAVEDATA" ] || { echo "FAIL: missing PSP/SAVEDATA in --save" >&2; exit 1; }
 [ -d "$FAKE_SAVE/PSP/PPSSPP_STATE" ] || { echo "FAIL: missing PSP/PPSSPP_STATE in --save" >&2; exit 1; }
