@@ -1,10 +1,10 @@
 id = "io.gizlet.runtime-ppsspp"
 name = "PPSSPP Runtime"
-version = "2.0.1"
+version = "2.0.2"
 kind = "runtime"
 runtime = 1
 license = "GPL-2.0-or-later"
-description = "PPSSPP 2.0 PlayStation Portable emulator runtime for Gizlet OS"
+description = "Requires Gizlet OS 0.11.9 or later. PPSSPP 2.0 PlayStation Portable emulator runtime for Gizlet OS"
 color = "#1f5a9c"
 
 [names]
@@ -15,11 +15,11 @@ ja = "PPSSPP ランタイム"
 ko = "PPSSPP 런타임"
 
 [descriptions]
-en = "Standalone PPSSPP 2.0 (SDL3 KMSDRM + OpenGL ES) runtime for PSP games and homebrew"
-zh-CN = "适用于 PSP 游戏和自制程序的 PPSSPP 2.0（SDL3 KMSDRM + OpenGL ES）独立运行时"
-zh-TW = "適用於 PSP 遊戲與自製程式的 PPSSPP 2.0（SDL3 KMSDRM + OpenGL ES）獨立執行時期"
-ja = "PSP ゲームおよび自作ソフト向け PPSSPP 2.0（SDL3 KMSDRM + OpenGL ES）ランタイム"
-ko = "PSP 게임 및 홈브류용 PPSSPP 2.0(SDL3 KMSDRM + OpenGL ES) 런타임"
+en = "Requires Gizlet OS 0.11.9 or later. Standalone PPSSPP 2.0 (SDL3 KMSDRM + OpenGL ES) runtime for PSP games and homebrew"
+zh-CN = "需先升级到质子 OS 0.11.9 或更高版本。适用于 PSP 游戏和自制程序的 PPSSPP 2.0（SDL3 KMSDRM + OpenGL ES）独立运行时"
+zh-TW = "需先升級至質子 OS 0.11.9 或更新版本。適用於 PSP 遊戲與自製程式的 PPSSPP 2.0（SDL3 KMSDRM + OpenGL ES）獨立執行時期"
+ja = "Gizlet OS 0.11.9 以降が必要です。PSP ゲームおよび自作ソフト向け PPSSPP 2.0（SDL3 KMSDRM + OpenGL ES）ランタイム"
+ko = "Gizlet OS 0.11.9 이상이 필요합니다. PSP 게임 및 홈브류용 PPSSPP 2.0(SDL3 KMSDRM + OpenGL ES) 런타임"
 
 [links]
 website = "https://www.ppsspp.org/"

@@ -13,6 +13,7 @@ rm -rf "$RT"
 unsquashfs -d "$RT" -no-xattrs -q "$RUNTIME_SQFS"
 
 forbidden=$(find "$RT" \( \
+    -name 'libfreetype.so*' -o -name 'libpng16.so*' -o \
     -name 'libc.so*' -o -name 'libc-*.so*' -o -name 'libm.so*' -o -name 'libpthread.so*' -o \
     -name 'libdl.so*' -o -name 'librt.so*' -o -name 'ld-linux-aarch64*' -o \
     -name 'libstdc++*' -o -name 'libgcc_s*' -o \
@@ -34,13 +35,9 @@ for req in \
     "$RT/usr/lib/ppsspp/assets/flash0/font/ltn0.pgf" \
     "$RT/usr/lib/ppsspp/assets/lang/zh_CN.ini" \
     "$RT/usr/lib/ppsspp/lib/libSDL3.so.0" \
-    "$RT/usr/lib/ppsspp/lib/libfreetype.so.6" \
-    "$RT/usr/lib/ppsspp/lib/libpng16.so.16" \
     "$RT/usr/share/doc/ppsspp/copyright" \
     "$RT/usr/share/doc/sdl3/copyright" \
-    "$RT/usr/share/doc/sdl3-ttf/copyright" \
-    "$RT/usr/share/doc/libfreetype6/copyright" \
-    "$RT/usr/share/doc/libpng16-16t64/copyright"
+    "$RT/usr/share/doc/sdl3-ttf/copyright"
 do
     [ -e "$req" ] || { echo "FAIL: missing $req in runtime.sqfs" >&2; exit 1; }
 done
@@ -68,11 +65,12 @@ rm -rf "$MOCK_RT1"
 mkdir -p "$MOCK_RT1/lib" "$MOCK_RT1/share/alsa" "$MOCK_RT1/share/fonts" "$MOCK_RT1/lib/dri" "$MOCK_RT1/lib/gbm" "$MOCK_RT1/share/glvnd/egl_vendor.d"
 : > "$MOCK_RT1/share/alsa/alsa.conf"
 
-# Populate exact Runtime 1 core libraries (from forky sysroot, excluding SDL3/freetype/png16).
+# Populate exact Runtime 1 core libraries (from forky sysroot, excluding SDL3).
 rt1_libs=(
     ld-linux-aarch64.so.1
     libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1
     libstdc++.so.6 libgcc_s.so.1
+    libfreetype.so.6 libpng16.so.16
     libz.so.1 libzstd.so.1 libbrotlidec.so.1 libbrotlicommon.so.1 libbz2.so.1.0
     libdrm.so.2 libgbm.so.1 libEGL.so.1 libGLESv2.so.2 libGLdispatch.so.0
     libasound.so.2 libudev.so.1 libcap.so.2 libexpat.so.1 libffi.so.8
@@ -92,6 +90,14 @@ for bin in "$RT/usr/lib/ppsspp/PPSSPPSDL" "$(readlink -f "$RT/usr/lib/ppsspp/lib
         --inhibit-cache \
         --library-path "$RT/usr/lib/ppsspp/lib:$MOCK_RT1/lib" \
         --list "$bin")
+    if [ "$bin" = "$RT/usr/lib/ppsspp/PPSSPPSDL" ]; then
+        for lib in libfreetype.so.6 libpng16.so.16; do
+            grep -Fq "$lib => $MOCK_RT1/lib/$lib " <<< "$out" || {
+                echo "FAIL: $bin did not resolve $lib from Runtime 1" >&2
+                exit 1
+            }
+        done
+    fi
     if printf '%s\n' "$out" | grep -q 'not found'; then
         echo "FAIL: unresolved symbols in $bin against Runtime 1:" >&2
         printf '%s\n' "$out" >&2

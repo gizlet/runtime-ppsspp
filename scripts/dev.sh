@@ -107,8 +107,6 @@ for req_prefix in (
     f"{prefix}/upstream/ppsspp-2.0.tar.xz",
     f"{prefix}/upstream/SDL3-3.4.22.tar.gz",
     f"{prefix}/upstream/SDL3_ttf-3.2.2.tar.gz",
-    f"{prefix}/debian-source/freetype_",
-    f"{prefix}/debian-source/libpng1.6_",
     f"{prefix}/debian-source/glibc_",
     f"{prefix}/relink/launch-relink.tar",
 ):

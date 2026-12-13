@@ -267,9 +267,6 @@ def _runtime_sqfs_impl(ctx):
         ctx.file.ppsspp_copyright: "ppsspp.copyright",
         ctx.file.launch_bin: "launch",
     }
-    for deb in ctx.files.debs:
-        if deb.basename.startswith(("libfreetype6.", "libfreetype6_", "libpng16-16t64.", "libpng16-16t64_")):
-            inputs[deb] = "debs/" + deb.basename
     krun_action(
         ctx,
         root_disk = ctx.file.sysroot,
@@ -292,7 +289,6 @@ runtime_sqfs = rule(
     implementation = _runtime_sqfs_impl,
     attrs = KRUN_ATTRS | {
         "sysroot": attr.label(mandatory = True, allow_single_file = [".sqfs"]),
-        "debs": attr.label(mandatory = True, allow_files = [".deb"]),
         "sdl3_bundle": attr.label(mandatory = True, allow_single_file = [".tar"]),
         "ppsspp_bin": attr.label(mandatory = True, allow_single_file = True),
         "ppsspp_assets": attr.label(mandatory = True, allow_single_file = [".tar"]),

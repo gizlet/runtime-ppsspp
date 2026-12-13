@@ -2,7 +2,7 @@
 """Resolve exact Debian source package metadata into packages.lock.json.
 
 Covers every Debian binary package shipped inside runtime.sqfs or statically
-linked into bin/launch (`libfreetype6`, `libpng16-16t64`, `libc6`, `libc6-dev`).
+linked into bin/launch (`libc6`, `libc6-dev`).
 """
 
 import argparse
@@ -14,8 +14,6 @@ from urllib.request import urlopen
 REDISTRIBUTED_BINARIES = (
     "libc6",
     "libc6-dev",
-    "libfreetype6",
-    "libpng16-16t64",
 )
 
 

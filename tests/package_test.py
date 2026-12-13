@@ -43,8 +43,7 @@ def main() -> None:
         for src in lock.get("sources", [])
         for pkg in src.get("binary_packages", [])
     }
-    for req_bin in ("libc6", "libc6-dev", "libfreetype6", "libpng16-16t64"):
-        assert req_bin in covered_bins, f"Missing Debian source entry for {req_bin} in packages.lock.json"
+    assert covered_bins == {"libc6", "libc6-dev"}, covered_bins
     for src in lock["sources"]:
         assert src["files"], f"Empty file list for source {src['source']}"
         for f in src["files"]:
