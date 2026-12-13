@@ -61,7 +61,7 @@ def main() -> None:
         for pkg in s.get("binary_packages", [])
     }
     deb_lines = []
-    for name in ("libfreetype6", "libpng16-16t64", "libc6", "libc6-dev"):
+    for name in ("libc6", "libc6-dev"):
         src = src_entries.get(name)
         src_note = f" (source: `{src['source']} {src['version']}`)" if src else ""
         deb_lines.append(f"- `{name}` (`{deb_versions.get(name, 'unknown')}`){src_note}")

@@ -63,7 +63,6 @@ filegroup(
 
 runtime_sqfs(
     name = "runtime",
-    debs = "@debian_forky_ppsspp//:debs",
     launch_bin = "//app:launch",
     out = "runtime.sqfs",
     ppsspp_assets = ":ppsspp-assets.tar",
