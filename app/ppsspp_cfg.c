@@ -92,7 +92,6 @@ static const struct kv_pair k_gamepad_table[] = {
     {"right_trigger", "10-4036"},
     {"back", "10-196"},
     {"start", "10-197"},
-    {"guide", "10-4"},
     {"left_stick", "10-106"},
     {"right_stick", "10-107"},
 };
@@ -826,10 +825,9 @@ static int write_controls_ini_at(int dirfd, const char *filename,
         mb_add_csv(&mbs[idx], &used, cfg->keyboard[axis_map[i].kb], ppsspp_keyboard_code);
     }
 
-    /* Pause: L2 + keyboard L2 + controller guide (10-4) + Escape (1-111 if unused). */
+    /* Fn/Guide belongs to Gizlet OS. Pause uses L2 and the keyboard shortcuts. */
     mb_add_csv(&mbs[CTRL_IDX_PAUSE], &used, cfg->gamepad[GIZLET_BTN_L2], ppsspp_gamepad_code);
     mb_add_csv(&mbs[CTRL_IDX_PAUSE], &used, cfg->keyboard[GIZLET_KB_L2], ppsspp_keyboard_code);
-    mb_add_code(&mbs[CTRL_IDX_PAUSE], &used, "10-4");
     if (!is_code_used(&used, "1-111")) {
         mb_add_code(&mbs[CTRL_IDX_PAUSE], &used, "1-111");
     }

@@ -1,0 +1,7 @@
+--- a/SDL/SDLJoystick.cpp
++++ b/SDL/SDLJoystick.cpp
+@@ -145,2 +145,2 @@
+-	case SDL_GAMEPAD_BUTTON_GUIDE:
+-		return NKCODE_BACK; // pause menu
++	case SDL_GAMEPAD_BUTTON_GUIDE:  // Gizlet OS owns Fn, including in PPSSPP menus.
++		return NKCODE_UNKNOWN;
