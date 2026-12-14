@@ -41,6 +41,7 @@ ppsspp_build(
     headless_bin = "PPSSPPHeadless",
     patches = [
         "//patches:draw_text_sdl_gizlet_font.patch",
+        "//patches:reserve_guide.patch",
     ],
     ppsspp_src = "@ppsspp_src//file",
     sdl3_bundle = ":sdl3",

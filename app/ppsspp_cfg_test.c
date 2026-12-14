@@ -56,6 +56,7 @@ int main(void) {
     /* 2. PPSSPP v2.0 SDL3 axis/button/keyboard codes */
     assert(strcmp(ppsspp_gamepad_code("left_trigger"), "10-4034") == 0);
     assert(strcmp(ppsspp_gamepad_code("right_trigger"), "10-4036") == 0);
+    assert(ppsspp_gamepad_code("guide") == NULL);
     assert(strcmp(ppsspp_gamepad_code("east"), "10-190") == 0);
     assert(strcmp(ppsspp_gamepad_code("south"), "10-189") == 0);
     assert(strcmp(ppsspp_keyboard_code("ArrowUp"), "1-19") == 0);
@@ -109,8 +110,20 @@ int main(void) {
     assert_contains(ctrls, "Cross = 10-189,1-67,1-38");
     assert_contains(ctrls, "An.Up = 10-4003");
     assert_contains(ctrls, "RightAn.Up = 10-4029");
-    assert_contains(ctrls, "Pause = 10-4034,1-54,10-4,1-111");
+    assert_contains(ctrls, "Pause = 10-4034,1-54,1-111\n");
     assert_contains(ctrls, "Fast-forward = 10-4036,1-31,1-61");
+    free(ctrls);
+
+    /* A previous release bound Guide to Pause. Rebuild that entry on launch,
+       even if a custom mapping still mentions Guide, without losing unrelated keys. */
+    assert(ppsspp_set_ini_key(controls_path, "ControlMapping", "Pause", "10-4034,1-54,10-4,1-111", 0) == 0);
+    assert(ppsspp_set_ini_key(controls_path, "ControlMapping", "Screenshot", "1-131", 0) == 0);
+    const char *with_guide = "GIZLET_GAMEPAD_L2=left_trigger,guide\nGIZLET_KEYBOARD_L2=KeyZ\n";
+    assert(ppsspp_apply_save_config(dir, "/game/", "zh_CN", with_guide) == 0);
+    ctrls = read_entire_file(controls_path);
+    assert_contains(ctrls, "Pause = 10-4034,1-54,1-111\n");
+    assert(strstr(ctrls, ",10-4,") == NULL);
+    assert_contains(ctrls, "Screenshot = 1-131\n");
     free(ctrls);
 
     /* 4. Swapped Xbox layout (swap_ab = 1): Cross = south (A), Circle = east (B), ButtonPreference = 1 */

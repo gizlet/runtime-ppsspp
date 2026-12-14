@@ -285,7 +285,7 @@ grep -q 'ButtonPreference = 1' "$FAKE_SAVE/PSP/SYSTEM/ppsspp.ini" || { echo "FAI
 grep -q 'AnalogDeadzone = 0.33' "$FAKE_SAVE/PSP/SYSTEM/ppsspp.ini" || { echo "FAIL: AnalogDeadzone mismatch" >&2; exit 1; }
 grep -q 'Cross = 10-189,1-62,1-39' "$FAKE_SAVE/PSP/SYSTEM/controls.ini" || { echo "FAIL: Cross controls mismatch" >&2; exit 1; }
 grep -q 'Circle = 10-190,1-67,1-38' "$FAKE_SAVE/PSP/SYSTEM/controls.ini" || { echo "FAIL: Circle controls mismatch" >&2; exit 1; }
-grep -q 'Pause = 10-4034,1-54,10-4,1-111' "$FAKE_SAVE/PSP/SYSTEM/controls.ini" || { echo "FAIL: Pause controls mismatch" >&2; exit 1; }
+grep -Fxq 'Pause = 10-4034,1-54,1-111' "$FAKE_SAVE/PSP/SYSTEM/controls.ini" || { echo "FAIL: Pause controls mismatch" >&2; exit 1; }
 grep -q 'Fast-forward = 10-4036,1-31,1-61' "$FAKE_SAVE/PSP/SYSTEM/controls.ini" || { echo "FAIL: Fast-forward controls mismatch" >&2; exit 1; }
 
 # Verify symlink safety inside --save against crafted ppsspp.ini.new, ppsspp.ini, and PSP/SYSTEM symlinks.
