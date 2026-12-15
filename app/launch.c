@@ -28,6 +28,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#define CONTAINER_RUNTIME_1 "/data/device/runtime/1"
+#define RUNNER_LIB "/usr/lib/ppsspp/lib"
+#include "runtime_graphics.h"
+
 #ifndef MS_NOSYMFOLLOW
 #define MS_NOSYMFOLLOW 256
 #endif
@@ -1221,12 +1225,6 @@ int main(int argc, char **argv) {
     }
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 
-    /* Configure Memory Stick inside isolated /save after privilege dropping. */
-    if (ppsspp_apply_save_config("/save", "/game/", lang_env, input_sh) != 0) {
-        fprintf(stderr, "launch: failed to write PPSSPP config inside /save\n");
-        _exit(1);
-    }
-
     char rom_path[PATH_MAX + 32];
     snprintf(rom_path, sizeof(rom_path), "/game/%s", entry_arg);
 
@@ -1250,21 +1248,36 @@ int main(int argc, char **argv) {
     if (asprintf(&env_vdrv, "SDL_VIDEO_DRIVER=%s", (sdl_vdrv && sdl_vdrv[0]) ? sdl_vdrv : "kmsdrm") < 0) _exit(1);
     if (asprintf(&env_adrv, "SDL_AUDIO_DRIVER=%s", (sdl_adrv && sdl_adrv[0]) ? sdl_adrv : "alsa") < 0) _exit(1);
 
-    char *child_env[24];
+    const int g31 = graphics_mode();
+    if (g31 < 0) _exit(1);
+    const char *child_env[24];
     int ei = 0;
     child_env[ei++] = "PATH=/usr/lib/ppsspp:/usr/bin:/bin";
     child_env[ei++] = "HOME=/save";
     child_env[ei++] = "XDG_CONFIG_HOME=/save/config";
     child_env[ei++] = "XDG_RUNTIME_DIR=/tmp";
     child_env[ei++] = "LANG=C.UTF-8";
-    child_env[ei++] = "LD_LIBRARY_PATH=/usr/lib/ppsspp/lib:/data/device/runtime/1/lib";
+    child_env[ei++] = g31
+        ? "LD_LIBRARY_PATH=" CONTAINER_RUNTIME_1 "/lib:" RUNNER_LIB
+        : "LD_LIBRARY_PATH=" RUNNER_LIB ":" CONTAINER_RUNTIME_1 "/lib";
     child_env[ei++] = env_vdrv;
     child_env[ei++] = env_adrv;
     child_env[ei++] = "ALSA_CONFIG_DIR=/data/device/runtime/1/share/alsa";
     child_env[ei++] = "ALSA_CONFIG_PATH=/data/device/runtime/1/share/alsa/alsa.conf";
-    child_env[ei++] = "LIBGL_DRIVERS_PATH=/data/device/runtime/1/lib/dri";
-    child_env[ei++] = "GBM_BACKENDS_PATH=/data/device/runtime/1/lib/gbm";
-    child_env[ei++] = "__EGL_VENDOR_LIBRARY_DIRS=/data/device/runtime/1/share/glvnd/egl_vendor.d";
+    child_env[ei++] = "__EGL_VENDOR_LIBRARY_DIRS=" EGL_DIR;
+    if (g31) {
+        if (mkdir("/tmp/ppsspp-cache", 0700)) {
+            perror("launch: PPSSPP cache");
+            _exit(1);
+        }
+        child_env[ei++] = "GIZLET_RUNTIME_1=" CONTAINER_RUNTIME_1;
+        child_env[ei++] = "XDG_CACHE_HOME=/tmp/ppsspp-cache";
+        child_env[ei++] = G31_VENDOR;
+        child_env[ei++] = G31_ICD;
+    } else {
+        child_env[ei++] = "LIBGL_DRIVERS_PATH=" CONTAINER_RUNTIME_1 "/lib/dri";
+        child_env[ei++] = "GBM_BACKENDS_PATH=" CONTAINER_RUNTIME_1 "/lib/gbm";
+    }
     child_env[ei++] = "GIZLET_FONT_DIR=/data/device/runtime/1/share/fonts";
     child_env[ei++] = "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt";
     if (sdl_gc && sdl_gc[0]) {
@@ -1272,6 +1285,16 @@ int main(int argc, char **argv) {
         child_env[ei++] = env_gc;
     }
     child_env[ei] = NULL;
+    if (g31 && verify_g31(child_env)) {
+        fputs("launch: G31 payload verification failed\n", stderr);
+        _exit(1);
+    }
+
+    /* Configure Memory Stick inside isolated /save after privilege dropping. */
+    if (ppsspp_apply_save_config("/save", "/game/", lang_env, input_sh) != 0) {
+        fprintf(stderr, "launch: failed to write PPSSPP config inside /save\n");
+        _exit(1);
+    }
 
     if (dry_run_env && strcmp(dry_run_env, "1") == 0) {
         /* Test hook (without invoking GPU): print container view & verify paths/libs. */
@@ -1298,7 +1321,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    execve("/usr/lib/ppsspp/PPSSPPSDL", child_argv, child_env);
+    execve("/usr/lib/ppsspp/PPSSPPSDL", child_argv, (char *const *)child_env);
     perror("launch: execve PPSSPPSDL");
     _exit(127);
 }

@@ -3,10 +3,25 @@ load("//runtime:defs.bzl", "forky_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
 
+cc_test(
+    name = "runtime_graphics_test",
+    srcs = [
+        "runtime_graphics.h",
+        "runtime_graphics_test.c",
+    ],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+)
+
 forky_cc_binary(
     name = "launch",
     srcs = [
         "launch.c",
+        "runtime_graphics.h",
         "ppsspp_cfg.c",
         "ppsspp_cfg.h",
     ],
