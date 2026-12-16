@@ -42,6 +42,11 @@ ppsspp_build(
     patches = [
         "//patches:draw_text_sdl_gizlet_font.patch",
         "//patches:reserve_guide.patch",
+        "//patches:skinned_no_fragment_depth_clamp.patch",
+        "//patches:opengl_copy_tex_sub_image.patch",
+        "//patches:opengl_depth_blit_before_pass.patch",
+        "//patches:curves_clip_near_plane_only.patch",
+        "//patches:sas_mix_on_emulation_thread.patch",
     ],
     ppsspp_src = "@ppsspp_src//file",
     sdl3_bundle = ":sdl3",

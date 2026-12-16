@@ -1,0 +1,128 @@
+# Upstream PPSSPP PR #23449 (commit 876ca841): software-clip curved patches only at the near plane
+# Avoids costly CPU transform of tessellated patches on GPUs without clip_distance.
+diff --git a/GPU/Common/DrawEngineCommon.cpp b/GPU/Common/DrawEngineCommon.cpp
+index 698aa4b..8ad31e1 100644
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -527,7 +527,7 @@ static void ScanBoundingBox(BoundingBoxState &result, const float *cullMatrix, c
+ }
+ 
+ template<u32 posFmt, u32 idxFmt>
+-static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, bool cpuCullSupported, ClipInfoFlags *clipInfoFlags) {
++static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, bool cpuCullSupported, ClipInfoFlags *clipInfoFlags, bool *behindNear) {
+ 	const int stride = dec->VertexSize();
+ 	const s8 *srcdata = (const s8 *)vdata + dec->posoff;
+ 	const bool depthClip = gstate.isDepthClipEnabled();
+@@ -546,6 +546,9 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
+ 		// All vertices were outside one side of the clipping cube. We can skip the draw entirely.
+ 		return false;
+ 	}
++	if (behindNear) {
++		*behindNear = AnyCompareBitsSet(anyBehindNear);
++	}
+ 
+ 	float minProjZ = FLT_MAX;
+ 	float maxProjZ = -FLT_MAX;
+@@ -740,7 +743,7 @@ void DrawEngineCommon::CheckSkinnedMinMaxZ(bool useHWTransform) {
+ 	}
+ }
+ 
+-bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *flags, bool cpuCullSupported) {
++bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *flags, bool cpuCullSupported, bool *behindNear) {
+ 	// Although this may lead to drawing that shouldn't happen, the viewport is more complex on VR.
+ 	// Let's always say objects are within bounds.
+ 	if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
+@@ -754,36 +757,36 @@ bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *
+ 	switch (vertType & GE_VTYPE_IDX_MASK) {
+ 	case GE_VTYPE_IDX_NONE:
+ 		switch (vertType & GE_VTYPE_POS_MASK) {
+-		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags);
+-		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags);
+-		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags);
++		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags, behindNear);
++		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags, behindNear);
++		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags, behindNear);
+ 		default:
+ 			break;
+ 		}
+ 		break;
+ 	case GE_VTYPE_IDX_8BIT:
+ 		switch (vertType & GE_VTYPE_POS_MASK) {
+-		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
+-		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
+-		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
++		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
++		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
++		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
+ 		default:
+ 			break;
+ 		}
+ 		break;
+ 	case GE_VTYPE_IDX_16BIT:
+ 		switch (vertType & GE_VTYPE_POS_MASK) {
+-		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
+-		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
+-		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
++		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
++		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
++		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
+ 		default:
+ 			break;
+ 		}
+ 		break;
+ 	case GE_VTYPE_IDX_32BIT:
+ 		switch (vertType & GE_VTYPE_POS_MASK) {
+-		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
+-		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
+-		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
++		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
++		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
++		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
+ 		default:
+ 			break;
+ 		}
+diff --git a/GPU/Common/DrawEngineCommon.h b/GPU/Common/DrawEngineCommon.h
+index 0989bbf..2c815f2 100644
+--- a/GPU/Common/DrawEngineCommon.h
++++ b/GPU/Common/DrawEngineCommon.h
+@@ -108,7 +108,8 @@ public:
+ 
+ 	// This is a less accurate version of TestBoundingBox, but faster. Can have more false positives.
+ 	// cpuCullSupported: the backend can take ClipInfoFlags::CpuCull for the draw (see CpuCullSupported()).
+-	static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *clipInfoFlags, bool cpuCullSupported = false);
++	// behindNear, if given, is set to whether any vertex is behind the near plane (unless the draw is culled).
++	static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *clipInfoFlags, bool cpuCullSupported = false, bool *behindNear = nullptr);
+ 	// If bounds isn't null, it gets where the draw can write, in the framebuffer's pixels.
+ 	bool TestBoundingBoxThrough(GEPrimitiveType prim, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, int *bytesRead, ClipInfoFlags *flags, DrawnBounds *bounds);
+ 	// For a draw too big or complex for TestBoundingBoxFast: the fallbacks it would need on a GPU that lacks
+diff --git a/GPU/Common/SplineCommon.cpp b/GPU/Common/SplineCommon.cpp
+index 20500b6..b3a4c2a 100644
+--- a/GPU/Common/SplineCommon.cpp
++++ b/GPU/Common/SplineCommon.cpp
+@@ -1429,16 +1429,22 @@ void DrawEngineCommon::SubmitCurve(const void *control_points, const void *indic
+ 		ERROR_LOG(Log::G3D, "Something went really wrong, vertex size: %d vs %d", vertexSize, (int)sizeof(SimpleVertex));
+ 	}
+ 
+-	// The same culling and clipping checks as for PRIM. A patch lies within the convex hull of its control
+-	// points, so testing those is enough: only a patch with points outside the clip volume in Z needs
+-	// software transform to clip it.
++	// The same culling check as for PRIM. A patch lies within the convex hull of its control points, so
++	// testing those is enough to skip one that's entirely outside. Software clipping transforms the whole
++	// tessellated patch on the CPU, so it's only used where nothing else works: a GPU without clip distances
++	// can't clip at the PSP's near plane, and a patch reaching behind it stretches across the screen (Test
++	// Drive Unlimited's hills over the sky, on a Mali-G57). The rest is left to the GPU.
+ 	ClipInfoFlags clipInfoFlags{};
+ 	if (!(origVertType & GE_VTYPE_THROUGH)) {
+ 		const int numTested = index_upper_bound - index_lower_bound + 1;
+-		if (!TestBoundingBoxFast(gstate_c.cullMatrix, simplified_control_points + index_lower_bound, nullptr, numTested, vdecoder, vertType & ~GE_VTYPE_IDX_MASK, &clipInfoFlags)) {
++		bool behindNear = false;
++		if (!TestBoundingBoxFast(gstate_c.cullMatrix, simplified_control_points + index_lower_bound, nullptr, numTested, vdecoder, vertType & ~GE_VTYPE_IDX_MASK, &clipInfoFlags, false, &behindNear)) {
+ 			gpuStats.perFrame.numCulledDraws++;
+ 			return;
+ 		}
++		if (!behindNear || gstate_c.Use(GPU_USE_CLIP_DISTANCE)) {
++			clipInfoFlags &= ~ClipInfoFlags::SoftClipCull;
++		}
+ 	}
+ 
+ 	// Make an array of pointers to the control points, to get rid of indices.
