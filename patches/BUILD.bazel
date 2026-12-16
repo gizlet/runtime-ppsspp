@@ -3,4 +3,9 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "draw_text_sdl_gizlet_font.patch",
     "reserve_guide.patch",
+    "skinned_no_fragment_depth_clamp.patch",
+    "opengl_copy_tex_sub_image.patch",
+    "opengl_depth_blit_before_pass.patch",
+    "curves_clip_near_plane_only.patch",
+    "sas_mix_on_emulation_thread.patch",
 ])

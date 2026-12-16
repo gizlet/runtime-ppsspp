@@ -1,0 +1,93 @@
+# Upstream PPSSPP PR #23416 (commit 0278d26b) + PR #23440 (commit 0b85bb79):
+# Mix SAS audio on the emulation thread by default to avoid thread wakeup overhead on slow ARM cores,
+# and wait for pending SAS mixes when the separate thread option is enabled.
+diff --git a/Core/Config.cpp b/Core/Config.cpp
+index a5f49b2..220134a 100644
+--- a/Core/Config.cpp
++++ b/Core/Config.cpp
+@@ -534,10 +534,6 @@ static constexpr ConfigSetting generalSettings[] = {
+ 		.Label(I18NCat::DEVELOPER, "Prevent loading overlays"),
+ };
+ 
+-static bool DefaultSasThread() {
+-	return cpu_info.num_cores > 1;
+-}
+-
+ static constexpr const char *achievementsLeaderboardTrackerPosNames[] = { "None", "Bottom Left", "Bottom Center", "Bottom Right", "Top Left", "Top Center", "Top Right", "Center Left", "Center Right" };
+ 
+ static constexpr ConfigSetting achievementSettings[] = {
+@@ -578,7 +574,9 @@ static constexpr const char *cPUCoreNames[] = { "Interpreter", "Dynarec/JIT (rec
+ static constexpr ConfigSetting cpuSettings[] = {
+ 	ConfigSetting("CPUCore", SETTING(g_Config, iCpuCore), &DefaultCpuCore, CfgFlag::PER_GAME | CfgFlag::REPORT)
+ 		.Label(I18NCat::SYSTEM, "CPU Core").Choices(cPUCoreNames),
+-	ConfigSetting("SeparateSASThread", SETTING(g_Config, bSeparateSASThread), &DefaultSasThread, CfgFlag::PER_GAME | CfgFlag::REPORT),
++	// Was SeparateSASThread, which defaulted to on. Renamed so that the new default also applies to old configs.
++	ConfigSetting("SASMixingThread", SETTING(g_Config, bSASMixingThread), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
++		.Label(I18NCat::DEVELOPER, "Mix SAS audio on a separate thread"),
+ 	ConfigSetting("IOTimingMethod", SETTING(g_Config, iIOTimingMethod), IOTIMING_FAST, CfgFlag::PER_GAME | CfgFlag::REPORT)
+ 		.Label(I18NCat::SYSTEM, "I/O timing method").Choices(iOTimingMethodNames),
+ 	ConfigSetting("FastMemoryAccess", SETTING(g_Config, bFastMemory), true, CfgFlag::PER_GAME)
+diff --git a/Core/Config.h b/Core/Config.h
+index 73f83f2..1ad5581 100644
+--- a/Core/Config.h
++++ b/Core/Config.h
+@@ -265,7 +265,7 @@ public:
+ 	bool bDisableHTTPS;
+ 
+ 	bool bShrinkIfWindowSmall;
+-	bool bSeparateSASThread;
++	bool bSASMixingThread;
+ 	int iIOTimingMethod;
+ 	int iLockedCPUSpeed;
+ 	bool bAutoSaveSymbolMap;
+diff --git a/Core/HLE/__sceAudio.cpp b/Core/HLE/__sceAudio.cpp
+index d59d0ba..3774a91 100644
+--- a/Core/HLE/__sceAudio.cpp
++++ b/Core/HLE/__sceAudio.cpp
+@@ -43,6 +43,7 @@
+ #include "Core/HLE/sceKernel.h"
+ #include "Core/HLE/sceKernelThread.h"
+ #include "Core/HLE/sceKernelInterrupt.h"
++#include "Core/HLE/sceSas.h"
+ #include "Core/HW/MeMMIO.h"
+ #include "Core/MIPS/MeCore.h"
+ #include "Core/Util/AudioFormat.h"
+@@ -708,6 +709,10 @@ void __AudioUpdate(bool resetRecording) {
+ 	// if the buffer somehow gets full.
+ 	memset(mixBuffer, 0, hwBlockSize * 2 * sizeof(s32));
+ 
++	// The channels read the game's buffers as they play, and a game can refill the one playing
++	// with a SAS mix (Gradius Collection does). Mixed on the SAS thread, that is still being written.
++	__SasWaitForMix();
++
+ 	audioMixing = true;
+ 	mixerDMABusy = __AudioAnyChannelPlaying();
+ 	bool woke = false;
+diff --git a/Core/HLE/sceSas.cpp b/Core/HLE/sceSas.cpp
+index 38fc15a..71066b7 100644
+--- a/Core/HLE/sceSas.cpp
++++ b/Core/HLE/sceSas.cpp
+@@ -180,7 +180,9 @@ void __SasInit() {
+ 
+ 	sasMixEvent = CoreTiming::RegisterEvent("SasMix", sasMixFinish);
+ 
+-	if (g_Config.bSeparateSASThread) {
++	// Off by default. The mix is short, and the game soon waits for it, so it's usually faster on the emulation thread:
++	// phones tend to run this thread on a slow core.
++	if (g_Config.bSASMixingThread) {
+ 		sasThreadState = SasThreadState::READY;
+ 		g_sasThread = std::thread(__SasThread);
+ 	} else {
+diff --git a/UI/DeveloperSettingsPages.cpp b/UI/DeveloperSettingsPages.cpp
+index 660a842..156ba08 100644
+--- a/UI/DeveloperSettingsPages.cpp
++++ b/UI/DeveloperSettingsPages.cpp
+@@ -164,6 +164,8 @@ static void BuildGeneralPage(SettingsPage *page) {
+ 	page->Setting(&g_Config.bEnableFPUExceptionTraps);
+ 	// Experimental, so not translated yet.
+ 	page->Setting(&g_Config.bEmulateMediaEngine);
++	// Takes effect the next time a game starts.
++	page->Setting(&g_Config.bSASMixingThread);
+ 
+ 	page->Choice("JIT debug tools").OpensScreen().OnClick([host](UI::EventParams &e) {
+ 		OnJitDebugTools(host);
