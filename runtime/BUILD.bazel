@@ -74,6 +74,7 @@ runtime_sqfs(
     ppsspp_assets = ":ppsspp-assets.tar",
     ppsspp_bin = ":PPSSPPSDL",
     ppsspp_copyright = ":ppsspp.copyright",
+    profiles = ["//profiles:profiles"],
     sdl3_bundle = ":sdl3",
     sysroot = ":forky_sysroot",
 )

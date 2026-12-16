@@ -41,8 +41,8 @@ cmake -S "$src" -B "$work/build" -G Ninja \
     -DCMAKE_DISABLE_FIND_PACKAGE_X11=TRUE \
     -DCMAKE_DISABLE_FIND_PACKAGE_Wayland=TRUE \
     -DCMAKE_DISABLE_FIND_PACKAGE_Fontconfig=TRUE \
-    -DCMAKE_C_FLAGS="-march=armv8-a -O2" \
-    -DCMAKE_CXX_FLAGS="-march=armv8-a -O2" \
+    -DCMAKE_C_FLAGS="-march=armv8-a -mtune=cortex-a35 -O3" \
+    -DCMAKE_CXX_FLAGS="-march=armv8-a -mtune=cortex-a35 -O3" \
     -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,$sdl_stage/usr/lib/aarch64-linux-gnu" \
     -DCMAKE_INSTALL_RPATH='$ORIGIN/lib' \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \

@@ -146,6 +146,52 @@ static int touch_file(const char *path, mode_t mode) {
     return 0;
 }
 
+static size_t read_host_compatible(char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    const char *override = getenv("GIZLET_PPSSPP_COMPATIBLE");
+    if (override && override[0]) {
+        size_t len = strlen(override);
+        if (len >= cap) {
+            len = cap - 1;
+        }
+        memcpy(buf, override, len);
+        buf[len] = '\0';
+        return len;
+    }
+    static const char *const k_paths[] = {
+        "/sys/firmware/devicetree/base/compatible",
+        "/proc/device-tree/compatible",
+    };
+    for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+        int fd = open(k_paths[i], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        size_t total = 0;
+        while (total < cap - 1) {
+            ssize_t r = read(fd, buf + total, cap - 1 - total);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                total = 0;
+                break;
+            }
+            if (r == 0) {
+                break;
+            }
+            total += (size_t)r;
+        }
+        close(fd);
+        if (total > 0) {
+            buf[total] = '\0';
+            return total;
+        }
+    }
+    buf[0] = '\0';
+    return 0;
+}
+
 static int copy_file(const char *src, const char *dst, mode_t mode) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) {
@@ -919,8 +965,10 @@ int main(int argc, char **argv) {
         use_loop = 1;
     }
 
-    /* Capture host-side input mapping & env before entering private namespaces. */
+    /* Capture host-side input mapping, hardware compatible list & env before entering private namespaces. */
     char *input_sh = run_gizlet_input_resolve();
+    char host_compat[4096];
+    size_t host_compat_len = read_host_compatible(host_compat, sizeof(host_compat));
     const char *lang_env = getenv("GIZLET_LANG");
     const char *sdl_vdrv = getenv("SDL_VIDEO_DRIVER");
     const char *sdl_adrv = getenv("SDL_AUDIO_DRIVER");
@@ -1222,7 +1270,10 @@ int main(int argc, char **argv) {
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 
     /* Configure Memory Stick inside isolated /save after privilege dropping. */
-    if (ppsspp_apply_save_config("/save", "/game/", lang_env, input_sh) != 0) {
+    char selected_profile[160] = "";
+    if (ppsspp_apply_save_config_with_profiles("/save", "/game/", lang_env, input_sh,
+                                               PPSSPP_PROFILES_DIR, host_compat, host_compat_len,
+                                               selected_profile, sizeof(selected_profile)) != 0) {
         fprintf(stderr, "launch: failed to write PPSSPP config inside /save\n");
         _exit(1);
     }
@@ -1277,11 +1328,12 @@ int main(int argc, char **argv) {
         /* Test hook (without invoking GPU): print container view & verify paths/libs. */
         struct statvfs sv;
         int game_ro = (statvfs(rom_path, &sv) == 0 && (sv.f_flag & ST_RDONLY) != 0) ? 1 : 0;
-        printf("DRY_RUN root=/ save=/save rom=%s ld_ok=%d rt1_ok=%d game_ro=%d\n",
+        printf("DRY_RUN root=/ save=/save rom=%s ld_ok=%d rt1_ok=%d game_ro=%d profile=%s\n",
                rom_path,
                access("/lib/ld-linux-aarch64.so.1", X_OK) == 0 ? 1 : 0,
                access("/data/device/runtime/1/lib/libc.so.6", R_OK) == 0 ? 1 : 0,
-               game_ro);
+               game_ro,
+               selected_profile[0] ? selected_profile : "none");
         fflush(stdout);
         _exit(0);
     }
