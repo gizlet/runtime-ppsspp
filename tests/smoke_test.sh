@@ -258,7 +258,18 @@ do
         exit 1
     }
 done
-sed -i 's/^FrameSkip = 1$/FrameSkip = 0/' "$RK_SAVE/PSP/SYSTEM/ppsspp.ini"
+if grep -q '\[GizletProfile\]' "$RK_SAVE/PSP/SYSTEM/ppsspp.ini"; then
+    echo "FAIL: [GizletProfile] metadata leaked into ppsspp.ini" >&2
+    exit 1
+fi
+[ "$(cat "$RK_SAVE/PSP/SYSTEM/.gizlet-profile")" = "rockchip,rk3326.ini:1" ] || {
+    echo "FAIL: unexpected .gizlet-profile stamp: $(cat "$RK_SAVE/PSP/SYSTEM/.gizlet-profile" 2>/dev/null || true)" >&2
+    exit 1
+}
+sed -i -e 's/^FrameSkip = 1$/FrameSkip = 0/' \
+       -e 's/^AutoFrameSkip = True$/AutoFrameSkip = False/' \
+       -e 's/^VerticalSync = False$/VerticalSync = True/' \
+       "$RK_SAVE/PSP/SYSTEM/ppsspp.ini"
 PATH="$FAKE_BIN:$PATH" \
     XDG_RUNTIME_DIR="$STAGE_CHECK" \
     GIZLET_RUNNER_ROOT="$RT" \
@@ -267,8 +278,68 @@ PATH="$FAKE_BIN:$PATH" \
     GIZLET_PPSSPP_COMPATIBLE="gameconsole,r36s-v20:gameconsole,eeclone:rockchip,rk3326" \
     GIZLET_PPSSPP_DRY_RUN=1 \
     "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$RK_SAVE" >/dev/null
-grep -Fxq 'FrameSkip = 0' "$RK_SAVE/PSP/SYSTEM/ppsspp.ini" || {
-    echo "FAIL: RK3326 profile overwrote user FrameSkip = 0" >&2
+for kv in 'FrameSkip = 0' 'AutoFrameSkip = False' 'VerticalSync = True'; do
+    grep -Fxq "$kv" "$RK_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+        echo "FAIL: RK3326 profile overwrote user setting '$kv'" >&2
+        exit 1
+    }
+done
+
+# Verify automatic one-time migration of existing v2.0.4-style saves (untouched upstream defaults upgrade, user edits preserved).
+MIG_SAVE=/tmp/fake-save-migrate
+rm -rf "$MIG_SAVE"
+mkdir -p "$MIG_SAVE/PSP/SYSTEM"
+cat <<'EOF' > "$MIG_SAVE/PSP/SYSTEM/ppsspp.ini"
+[CPU]
+CPUSpeed = 222
+[Graphics]
+GraphicsBackend = 0 (OPENGL)
+InternalResolution = 2
+AnisotropyLevel = 4
+VerticalSync = True
+BloomHack = 0
+FrameSkip = 0
+AutoFrameSkip = False
+EOF
+PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="gameconsole,r36s-v20:gameconsole,eeclone:rockchip,rk3326" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$MIG_SAVE" >/dev/null
+for kv in \
+    'CPUSpeed = 222' \
+    'GraphicsBackend = 0 (OPENGL)' \
+    'InternalResolution = 2' \
+    'AnisotropyLevel = 0' \
+    'VerticalSync = False' \
+    'BloomHack = 2' \
+    'FrameSkip = 1' \
+    'AutoFrameSkip = True'
+do
+    grep -Fxq "$kv" "$MIG_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+        echo "FAIL: migrated ppsspp.ini missing expected '$kv'" >&2
+        cat "$MIG_SAVE/PSP/SYSTEM/ppsspp.ini" >&2
+        exit 1
+    }
+done
+[ "$(cat "$MIG_SAVE/PSP/SYSTEM/.gizlet-profile")" = "rockchip,rk3326.ini:1" ] || {
+    echo "FAIL: migrated save missing expected .gizlet-profile stamp" >&2
+    exit 1
+}
+sed -i 's/^VerticalSync = False$/VerticalSync = True/' "$MIG_SAVE/PSP/SYSTEM/ppsspp.ini"
+PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="gameconsole,r36s-v20:gameconsole,eeclone:rockchip,rk3326" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$MIG_SAVE" >/dev/null
+grep -Fxq 'VerticalSync = True' "$MIG_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+    echo "FAIL: post-migration user revert of VerticalSync was overwritten" >&2
     exit 1
 }
 if [ -n "$(ls -A "$STAGE_CHECK")" ]; then
@@ -394,6 +465,21 @@ fi
     exit 1
 }
 
+rm -f "$SYM_SAVE/PSP/SYSTEM/ppsspp.ini" "$SYM_SAVE/PSP/SYSTEM/.gizlet-profile"
+ln -s "$HOST_VICTIM" "$SYM_SAVE/PSP/SYSTEM/.gizlet-profile"
+if PATH="$FAKE_BIN:$PATH" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$SYM_SAVE" 2>/dev/null; then
+    echo "FAIL: launch accepted symlinked .gizlet-profile" >&2
+    exit 1
+fi
+[ "$(cat "$HOST_VICTIM")" = "UNCHANGED_HOST_FILE" ] || {
+    echo "FAIL: symlinked .gizlet-profile modified host victim file!" >&2
+    exit 1
+}
+
 rm -rf "$SYM_SAVE/PSP/SYSTEM"
 ln -s "$HOST_VICTIM_DIR" "$SYM_SAVE/PSP/SYSTEM"
 if PATH="$FAKE_BIN:$PATH" \
@@ -408,7 +494,7 @@ fi
     echo "FAIL: symlinked PSP/SYSTEM wrote inside host victim dir!" >&2
     exit 1
 }
-echo "PASS: crafted --save symlink defense (ppsspp.ini.new, ppsspp.ini, PSP/SYSTEM)"
+echo "PASS: crafted --save symlink defense (ppsspp.ini.new, ppsspp.ini, .gizlet-profile, PSP/SYSTEM)"
 
 # Verify SIGTERM forwarding & clean exit.
 PATH="$FAKE_BIN:$PATH" \

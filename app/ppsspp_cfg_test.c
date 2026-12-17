@@ -270,7 +270,7 @@ int main(void) {
     snprintf(pfile, sizeof(pfile), "%s/rockchip,rk3326.ini", prof_dir);
     pf = fopen(pfile, "wb");
     assert(pf != NULL);
-    fputs("[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\nBloomHack = 2\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
+    fputs("[GizletProfile]\nRevision = 1\n\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\nBloomHack = 2\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
     assert(fclose(pf) == 0);
 
     snprintf(pfile, sizeof(pfile), "%s/gameconsole,r36s-v20.ini", prof_dir);
@@ -303,7 +303,7 @@ int main(void) {
     assert(ppsspp_select_profile(prof_dir, NULL, 0, matched, sizeof(matched)) == 1);
     assert(strcmp(matched, "default.ini") == 0);
 
-    /* Apply RK3326 profile into a fresh save dir, verify defaults seeded & user edits preserved. */
+    /* Apply RK3326 profile into a fresh save dir, verify defaults seeded, stamp written & user edits preserved. */
     char save_rk[512];
     snprintf(save_rk, sizeof(save_rk), "%s/save_rk3326", dir);
     assert(mkdir(save_rk, 0755) == 0);
@@ -313,7 +313,9 @@ int main(void) {
     assert(strcmp(matched, "rockchip,rk3326.ini") == 0);
 
     char rk_ini_path[600];
+    char rk_stamp_path[600];
     snprintf(rk_ini_path, sizeof(rk_ini_path), "%s/PSP/SYSTEM/ppsspp.ini", save_rk);
+    snprintf(rk_stamp_path, sizeof(rk_stamp_path), "%s/PSP/SYSTEM/.gizlet-profile", save_rk);
     char *rk_ini = read_entire_file(rk_ini_path);
     assert_contains(rk_ini, "AnisotropyLevel = 0\n");
     assert_contains(rk_ini, "VerticalSync = False\n");
@@ -321,16 +323,24 @@ int main(void) {
     assert_contains(rk_ini, "FrameSkip = 1\n");
     assert_contains(rk_ini, "AutoFrameSkip = True\n");
     assert_contains(rk_ini, "FullScreen = True\n");
+    assert(strstr(rk_ini, "[GizletProfile]") == NULL);
+    assert(strstr(rk_ini, "Revision") == NULL);
     free(rk_ini);
 
-    /* User edits FrameSkip = 0 and VerticalSync = True -> must be preserved across relaunch. */
+    char *rk_stamp = read_entire_file(rk_stamp_path);
+    assert(strcmp(rk_stamp, "rockchip,rk3326.ini:1\n") == 0);
+    free(rk_stamp);
+
+    /* User edits FrameSkip = 0, AutoFrameSkip = False, VerticalSync = True -> preserved across relaunch. */
     assert(ppsspp_set_ini_key(rk_ini_path, "Graphics", "FrameSkip", "0", 0) == 0);
+    assert(ppsspp_set_ini_key(rk_ini_path, "Graphics", "AutoFrameSkip", "False", 0) == 0);
     assert(ppsspp_set_ini_key(rk_ini_path, "Graphics", "VerticalSync", "True", 0) == 0);
     assert(ppsspp_apply_save_config_with_profiles(save_rk, "/game/", "zh_CN", sh_default,
                                                   prof_dir, dt_g80c, sizeof(dt_g80c),
                                                   matched, sizeof(matched)) == 0);
     rk_ini = read_entire_file(rk_ini_path);
     assert_contains(rk_ini, "FrameSkip = 0\n");
+    assert_contains(rk_ini, "AutoFrameSkip = False\n");
     assert_contains(rk_ini, "VerticalSync = True\n");
     assert_contains(rk_ini, "AnisotropyLevel = 0\n");
     free(rk_ini);
@@ -350,6 +360,163 @@ int main(void) {
     assert_contains(def_ini, "FullScreen = True\n");
     assert(strstr(def_ini, "FullScreen = False") == NULL);
     free(def_ini);
+
+    /* 10. One-time profile migration for existing v2.0.4 saves, user-edit preservation, revision bump & symlink defense. */
+    /* 10a. Full untouched PPSSPP 2.0 upstream defaults (with UTF-8 BOM, no .gizlet-profile) -> all 5 keys migrate. */
+    char save_v204[512];
+    snprintf(save_v204, sizeof(save_v204), "%s/save_v204", dir);
+    char v204_sys[600];
+    char v204_ini_path[640];
+    char v204_stamp_path[640];
+    snprintf(v204_sys, sizeof(v204_sys), "%s/PSP", save_v204);
+    assert(mkdir(save_v204, 0755) == 0);
+    assert(mkdir(v204_sys, 0755) == 0);
+    snprintf(v204_sys, sizeof(v204_sys), "%s/PSP/SYSTEM", save_v204);
+    assert(mkdir(v204_sys, 0755) == 0);
+    snprintf(v204_ini_path, sizeof(v204_ini_path), "%s/ppsspp.ini", v204_sys);
+    snprintf(v204_stamp_path, sizeof(v204_stamp_path), "%s/.gizlet-profile", v204_sys);
+
+    FILE *mf = fopen(v204_ini_path, "wb");
+    assert(mf != NULL);
+    fputs("\xEF\xBB\xBF[General]\nLanguage = zh_CN\n\n[CPU]\nCPUSpeed = 222\n\n[Graphics]\n"
+          "GraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 4\n"
+          "VerticalSync = True\nBloomHack = 0\nFrameSkip = 0\nAutoFrameSkip = False\n", mf);
+    assert(fclose(mf) == 0);
+
+    assert(ppsspp_apply_save_config_with_profiles(save_v204, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_g80c, sizeof(dt_g80c),
+                                                  matched, sizeof(matched)) == 0);
+    assert(strcmp(matched, "rockchip,rk3326.ini") == 0);
+
+    char *v204_ini = read_entire_file(v204_ini_path);
+    assert_contains(v204_ini, "AnisotropyLevel = 0\n");
+    assert_contains(v204_ini, "VerticalSync = False\n");
+    assert_contains(v204_ini, "BloomHack = 2\n");
+    assert_contains(v204_ini, "FrameSkip = 1\n");
+    assert_contains(v204_ini, "AutoFrameSkip = True\n");
+    assert_contains(v204_ini, "CPUSpeed = 222\n");
+    assert(strstr(v204_ini, "[GizletProfile]") == NULL);
+    free(v204_ini);
+
+    char *v204_stamp = read_entire_file(v204_stamp_path);
+    assert(strcmp(v204_stamp, "rockchip,rk3326.ini:1\n") == 0);
+    free(v204_stamp);
+
+    /* 10b. Idempotency: user reverts all 5 settings back to upstream defaults -> relaunch MUST NOT re-migrate. */
+    assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "AnisotropyLevel", "4", 0) == 0);
+    assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "VerticalSync", "True", 0) == 0);
+    assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "BloomHack", "0", 0) == 0);
+    assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "FrameSkip", "0", 0) == 0);
+    assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "AutoFrameSkip", "False", 0) == 0);
+    assert(ppsspp_apply_save_config_with_profiles(save_v204, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_g80c, sizeof(dt_g80c),
+                                                  matched, sizeof(matched)) == 0);
+    v204_ini = read_entire_file(v204_ini_path);
+    assert_contains(v204_ini, "AnisotropyLevel = 4\n");
+    assert_contains(v204_ini, "VerticalSync = True\n");
+    assert_contains(v204_ini, "BloomHack = 0\n");
+    assert_contains(v204_ini, "FrameSkip = 0\n");
+    assert_contains(v204_ini, "AutoFrameSkip = False\n");
+    free(v204_ini);
+
+    /* 10c. Partial user customization on v2.0.4 save: untouched keys migrate, customized keys & FrameSkip pair preserved. */
+    char save_part[512];
+    snprintf(save_part, sizeof(save_part), "%s/save_partial", dir);
+    char part_sys[600];
+    char part_ini_path[640];
+    snprintf(part_sys, sizeof(part_sys), "%s/PSP", save_part);
+    assert(mkdir(save_part, 0755) == 0);
+    assert(mkdir(part_sys, 0755) == 0);
+    snprintf(part_sys, sizeof(part_sys), "%s/PSP/SYSTEM", save_part);
+    assert(mkdir(part_sys, 0755) == 0);
+    snprintf(part_ini_path, sizeof(part_ini_path), "%s/ppsspp.ini", part_sys);
+
+    mf = fopen(part_ini_path, "wb");
+    assert(mf != NULL);
+    fputs("[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 2\n"
+          "AnisotropyLevel = 4\nVerticalSync = True\nBloomHack = 3\n"
+          "FrameSkip = 2\nAutoFrameSkip = False\n", mf);
+    assert(fclose(mf) == 0);
+
+    assert(ppsspp_apply_save_config_with_profiles(save_part, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_g80c, sizeof(dt_g80c),
+                                                  matched, sizeof(matched)) == 0);
+    char *part_ini = read_entire_file(part_ini_path);
+    assert_contains(part_ini, "InternalResolution = 2\n");
+    assert_contains(part_ini, "AnisotropyLevel = 0\n");
+    assert_contains(part_ini, "VerticalSync = False\n");
+    assert_contains(part_ini, "BloomHack = 3\n");
+    assert_contains(part_ini, "FrameSkip = 2\n");
+    assert_contains(part_ini, "AutoFrameSkip = False\n");
+    free(part_ini);
+
+    /* Reverse FrameSkip pair half: FrameSkip = 0 with AutoFrameSkip = True must preserve both. */
+    char save_pair2[512];
+    snprintf(save_pair2, sizeof(save_pair2), "%s/save_pair2", dir);
+    char pair2_sys[600];
+    char pair2_ini_path[640];
+    snprintf(pair2_sys, sizeof(pair2_sys), "%s/PSP", save_pair2);
+    assert(mkdir(save_pair2, 0755) == 0);
+    assert(mkdir(pair2_sys, 0755) == 0);
+    snprintf(pair2_sys, sizeof(pair2_sys), "%s/PSP/SYSTEM", save_pair2);
+    assert(mkdir(pair2_sys, 0755) == 0);
+    snprintf(pair2_ini_path, sizeof(pair2_ini_path), "%s/ppsspp.ini", pair2_sys);
+
+    mf = fopen(pair2_ini_path, "wb");
+    assert(mf != NULL);
+    fputs("[Graphics]\nFrameSkip = 0\nAutoFrameSkip = True\nAnisotropyLevel = 4\n", mf);
+    assert(fclose(mf) == 0);
+
+    assert(ppsspp_apply_save_config_with_profiles(save_pair2, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_g80c, sizeof(dt_g80c),
+                                                  matched, sizeof(matched)) == 0);
+    char *pair2_ini = read_entire_file(pair2_ini_path);
+    assert_contains(pair2_ini, "FrameSkip = 0\n");
+    assert_contains(pair2_ini, "AutoFrameSkip = True\n");
+    assert_contains(pair2_ini, "AnisotropyLevel = 0\n");
+    free(pair2_ini);
+
+    /* 10d. Revision bump (Revision = 2) triggers one-time migration and updates .gizlet-profile stamp. */
+    snprintf(pfile, sizeof(pfile), "%s/rockchip,rk3326.ini", prof_dir);
+    pf = fopen(pfile, "wb");
+    assert(pf != NULL);
+    fputs("[GizletProfile]\nRevision = 2\n\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\nBloomHack = 2\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
+    assert(fclose(pf) == 0);
+
+    assert(ppsspp_apply_save_config_with_profiles(save_v204, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_g80c, sizeof(dt_g80c),
+                                                  matched, sizeof(matched)) == 0);
+    v204_ini = read_entire_file(v204_ini_path);
+    assert_contains(v204_ini, "AnisotropyLevel = 0\n");
+    assert_contains(v204_ini, "VerticalSync = False\n");
+    assert_contains(v204_ini, "BloomHack = 2\n");
+    assert_contains(v204_ini, "FrameSkip = 1\n");
+    assert_contains(v204_ini, "AutoFrameSkip = True\n");
+    free(v204_ini);
+    v204_stamp = read_entire_file(v204_stamp_path);
+    assert(strcmp(v204_stamp, "rockchip,rk3326.ini:2\n") == 0);
+    free(v204_stamp);
+
+    /* 10e. Malformed [GizletProfile] revision (containing ':') or unknown metadata key is rejected. */
+    snprintf(pfile, sizeof(pfile), "%s/bad,rev.ini", prof_dir);
+    pf = fopen(pfile, "wb");
+    assert(pf != NULL);
+    fputs("[GizletProfile]\nRevision = 1:bad\n\n[Graphics]\nBloomHack = 2\n", pf);
+    assert(fclose(pf) == 0);
+    const char dt_badrev[] = "bad,rev\0";
+    assert(ppsspp_apply_save_config_with_profiles(save_v204, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_badrev, sizeof(dt_badrev),
+                                                  matched, sizeof(matched)) == -1);
+
+    /* 10f. Symlinked .gizlet-profile -> victim_file must fail cleanly without touching victim_file. */
+    assert(unlink(v204_stamp_path) == 0);
+    assert(symlink(victim_file, v204_stamp_path) == 0);
+    assert(ppsspp_apply_save_config_with_profiles(save_v204, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_g80c, sizeof(dt_g80c),
+                                                  matched, sizeof(matched)) == -1);
+    vcontent = read_entire_file(victim_file);
+    assert(strcmp(vcontent, "SAFE_SENTINEL") == 0);
+    free(vcontent);
 
     /* Cleanup temp directory */
     char cmd[600];
