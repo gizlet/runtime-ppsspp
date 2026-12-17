@@ -21,3 +21,9 @@ Starting with runtime 2.0.4, the build backports upstream PPSSPP 2.0.1 Mali/Open
 - Align `GLRRenderPassAction` with `Draw::RPAction` and hoist depth blits before passes that have not used depth yet (PPSSPP #23465 / `e097327b`).
 - Software-clip curved patches only at the near plane when `clip_distance` is unavailable (PPSSPP #23449 / `876ca841`).
 - Mix SAS audio on the emulation thread by default and synchronize before channel mixing when threaded (PPSSPP #23416 / `0278d26b` and #23440 / `0b85bb79`).
+
+## Per-SoC default profiles & Cortex-A35 tuning (2.0.5)
+
+Starting with runtime 2.0.5, `runtime.sqfs` ships per-SoC/board PPSSPP default profiles under `/usr/share/gizlet-ppsspp/profiles/` (`default.ini`, `rockchip,rk3326.ini`, `rockchip,px30.ini`). At launch, `bin/launch` reads the host Device Tree `/sys/firmware/devicetree/base/compatible` list (ordered most-specific board to SoC, overridable with `GIZLET_PPSSPP_COMPATIBLE` for testing), selects the first matching `<compatible>.ini` or falls back to `default.ini`, and applies keys only when missing from `/save/PSP/SYSTEM/ppsspp.ini` so user changes made inside PPSSPP are always preserved.
+
+For RK3326 / PX30 (Cortex-A35 + Mali-G31 Panfrost), `rockchip,rk3326.ini` seeds `AnisotropyLevel = 0`, `VerticalSync = False`, `BloomHack = 2`, `FrameSkip = 1`, and `AutoFrameSkip = True` alongside `GraphicsBackend = 0 (OPENGL)` and `InternalResolution = 1`. PPSSPP is also compiled with `-march=armv8-a -mtune=cortex-a35 -O3` (universal ARMv8-A ISA, tuned for in-order Cortex-A35 scheduling).

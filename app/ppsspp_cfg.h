@@ -9,6 +9,7 @@ extern "C" {
 
 #define PPSSPP_CFG_MAX_STR 512
 #define PPSSPP_CFG_MAX_DEADZONE 32
+#define PPSSPP_PROFILES_DIR "/usr/share/gizlet-ppsspp/profiles"
 
 enum {
     GIZLET_BTN_UP = 0,
@@ -76,6 +77,20 @@ int ppsspp_set_ini_key(const char *path, const char *section, const char *key,
                        const char *value, int only_if_missing);
 
 int ppsspp_write_controls_ini(const char *path, const struct ppsspp_input_cfg *cfg);
+
+int ppsspp_select_profile(const char *profiles_dir,
+                          const char *compatible_buf, size_t compatible_len,
+                          char *out_name, size_t out_sz);
+
+int ppsspp_apply_save_config_with_profiles(const char *save_dir,
+                                           const char *browse_dir,
+                                           const char *gizlet_lang,
+                                           const char *input_sh_text,
+                                           const char *profiles_dir,
+                                           const char *compatible_buf,
+                                           size_t compatible_len,
+                                           char *selected_profile,
+                                           size_t selected_profile_sz);
 
 int ppsspp_apply_save_config(const char *save_dir, const char *browse_dir,
                              const char *gizlet_lang, const char *input_sh_text);

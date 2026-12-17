@@ -35,6 +35,9 @@ for req in \
     "$RT/usr/lib/ppsspp/assets/flash0/font/ltn0.pgf" \
     "$RT/usr/lib/ppsspp/assets/lang/zh_CN.ini" \
     "$RT/usr/lib/ppsspp/lib/libSDL3.so.0" \
+    "$RT/usr/share/gizlet-ppsspp/profiles/default.ini" \
+    "$RT/usr/share/gizlet-ppsspp/profiles/rockchip,rk3326.ini" \
+    "$RT/usr/share/gizlet-ppsspp/profiles/rockchip,px30.ini" \
     "$RT/usr/share/doc/ppsspp/copyright" \
     "$RT/usr/share/doc/sdl3/copyright" \
     "$RT/usr/share/doc/sdl3-ttf/copyright"
@@ -194,8 +197,78 @@ dry_out=$(PATH="$FAKE_BIN:$PATH" \
     GIZLET_PPSSPP_DRY_RUN=1 \
     "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$FAKE_SAVE")
 echo "  launch dry-run: $dry_out"
-printf '%s\n' "$dry_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso ld_ok=1 rt1_ok=1 game_ro=1' || {
+printf '%s\n' "$dry_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso ld_ok=1 rt1_ok=1 game_ro=1 profile=' || {
     echo "FAIL: unexpected launch dry-run output: $dry_out" >&2
+    exit 1
+}
+
+# Verify fallback to default.ini on unrecognized compatible strings.
+DEF_SAVE=/tmp/fake-save-default
+rm -rf "$DEF_SAVE"
+mkdir -p "$DEF_SAVE"
+def_out=$(PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=en_US \
+    GIZLET_PPSSPP_COMPATIBLE="vendor,unknown-soc" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$DEF_SAVE")
+echo "  launch default-profile dry-run: $def_out"
+printf '%s\n' "$def_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso ld_ok=1 rt1_ok=1 game_ro=1 profile=default.ini' || {
+    echo "FAIL: unexpected default-profile dry-run output: $def_out" >&2
+    exit 1
+}
+grep -Fxq 'GraphicsBackend = 0 (OPENGL)' "$DEF_SAVE/PSP/SYSTEM/ppsspp.ini" || { echo "FAIL: default.ini missing GraphicsBackend" >&2; exit 1; }
+grep -Fxq 'InternalResolution = 1' "$DEF_SAVE/PSP/SYSTEM/ppsspp.ini" || { echo "FAIL: default.ini missing InternalResolution" >&2; exit 1; }
+if grep -q '^FrameSkip = ' "$DEF_SAVE/PSP/SYSTEM/ppsspp.ini"; then
+    echo "FAIL: default.ini unexpectedly set FrameSkip" >&2
+    exit 1
+fi
+
+# Verify per-SoC profile selection via GIZLET_PPSSPP_COMPATIBLE (RK3326) & user-edit preservation.
+RK_SAVE=/tmp/fake-save-rk3326
+rm -rf "$RK_SAVE"
+mkdir -p "$RK_SAVE"
+rk_out=$(PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="gameconsole,r36s-v20:gameconsole,eeclone:rockchip,rk3326" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$RK_SAVE")
+echo "  launch rk3326 dry-run: $rk_out"
+printf '%s\n' "$rk_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso ld_ok=1 rt1_ok=1 game_ro=1 profile=rockchip,rk3326.ini' || {
+    echo "FAIL: unexpected rk3326 dry-run output: $rk_out" >&2
+    exit 1
+}
+for kv in \
+    'GraphicsBackend = 0 (OPENGL)' \
+    'InternalResolution = 1' \
+    'AnisotropyLevel = 0' \
+    'VerticalSync = False' \
+    'BloomHack = 2' \
+    'FrameSkip = 1' \
+    'AutoFrameSkip = True'
+do
+    grep -Fxq "$kv" "$RK_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+        echo "FAIL: missing RK3326 profile key '$kv' in ppsspp.ini" >&2
+        cat "$RK_SAVE/PSP/SYSTEM/ppsspp.ini" >&2
+        exit 1
+    }
+done
+sed -i 's/^FrameSkip = 1$/FrameSkip = 0/' "$RK_SAVE/PSP/SYSTEM/ppsspp.ini"
+PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="gameconsole,r36s-v20:gameconsole,eeclone:rockchip,rk3326" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$RK_SAVE" >/dev/null
+grep -Fxq 'FrameSkip = 0' "$RK_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+    echo "FAIL: RK3326 profile overwrote user FrameSkip = 0" >&2
     exit 1
 }
 if [ -n "$(ls -A "$STAGE_CHECK")" ]; then

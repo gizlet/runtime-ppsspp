@@ -963,8 +963,183 @@ int ppsspp_write_controls_ini(const char *path, const struct ppsspp_input_cfg *c
     return rc;
 }
 
-int ppsspp_apply_save_config(const char *save_dir, const char *browse_dir,
-                             const char *gizlet_lang, const char *input_sh_text) {
+static int is_valid_compat_token(const char *tok, size_t len) {
+    if (len == 0 || len > 128 || tok[0] == '.') {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)tok[i];
+        if (!(isalnum(c) || c == ',' || c == '.' || c == '_' || c == '-' || c == '+')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int regular_file_exists_at(int dirfd, const char *filename) {
+    int fd = openat(dirfd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    struct stat st;
+    int ok = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    close(fd);
+    return ok;
+}
+
+static int select_profile_at(int prof_fd,
+                             const char *compatible_buf, size_t compatible_len,
+                             char *out_name, size_t out_sz) {
+    if (out_name && out_sz > 0) {
+        out_name[0] = '\0';
+    }
+    int matched = 0;
+    if (compatible_buf && compatible_len > 0) {
+        size_t i = 0;
+        while (i < compatible_len) {
+            while (i < compatible_len &&
+                   (compatible_buf[i] == '\0' || compatible_buf[i] == '\n' ||
+                    compatible_buf[i] == '\r' || compatible_buf[i] == ':')) {
+                i++;
+            }
+            if (i >= compatible_len) {
+                break;
+            }
+            size_t start = i;
+            while (i < compatible_len &&
+                   compatible_buf[i] != '\0' && compatible_buf[i] != '\n' &&
+                   compatible_buf[i] != '\r' && compatible_buf[i] != ':') {
+                i++;
+            }
+            size_t len = i - start;
+            if (!is_valid_compat_token(compatible_buf + start, len)) {
+                continue;
+            }
+            char cand[160];
+            int n = snprintf(cand, sizeof(cand), "%.*s.ini", (int)len, compatible_buf + start);
+            if (n > 0 && (size_t)n < sizeof(cand) && regular_file_exists_at(prof_fd, cand)) {
+                if (out_name && out_sz > 0) {
+                    copy_str(out_name, out_sz, cand);
+                }
+                matched = 1;
+                break;
+            }
+        }
+    }
+
+    if (!matched && regular_file_exists_at(prof_fd, "default.ini")) {
+        if (out_name && out_sz > 0) {
+            copy_str(out_name, out_sz, "default.ini");
+        }
+        matched = 1;
+    }
+
+    return matched;
+}
+
+int ppsspp_select_profile(const char *profiles_dir,
+                          const char *compatible_buf, size_t compatible_len,
+                          char *out_name, size_t out_sz) {
+    if (out_name && out_sz > 0) {
+        out_name[0] = '\0';
+    }
+    if (!profiles_dir || !profiles_dir[0]) {
+        return 0;
+    }
+    int prof_fd = safe_open_dir_root(profiles_dir);
+    if (prof_fd < 0) {
+        return 0;
+    }
+    int matched = select_profile_at(prof_fd, compatible_buf, compatible_len, out_name, out_sz);
+    close(prof_fd);
+    return matched;
+}
+
+static int apply_profile_at(int sys_fd, int prof_fd, const char *profile_name) {
+    int io_err = 0;
+    FILE *in = safe_read_open_at(prof_fd, profile_name, &io_err);
+    if (!in || io_err) {
+        return -1;
+    }
+
+    char section[256] = "";
+    char buf[4096];
+    size_t line_no = 0;
+    int rc = 0;
+
+    while (fgets(buf, sizeof(buf), in)) {
+        size_t raw_len = strlen(buf);
+        if (raw_len == sizeof(buf) - 1 && buf[raw_len - 1] != '\n' && !feof(in)) {
+            rc = -1;
+            break;
+        }
+        if (line_no == 0 && (unsigned char)buf[0] == 0xEF &&
+            (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) {
+            memmove(buf, buf + 3, strlen(buf + 3) + 1);
+        }
+        line_no++;
+        trim_ws(buf);
+        if (buf[0] == '\0' || buf[0] == '#' || buf[0] == ';') {
+            continue;
+        }
+        size_t len = strlen(buf);
+        if (buf[0] == '[' && buf[len - 1] == ']') {
+            buf[len - 1] = '\0';
+            char sec_tmp[256];
+            copy_str(sec_tmp, sizeof(sec_tmp), buf + 1);
+            trim_ws(sec_tmp);
+            if (!sec_tmp[0]) {
+                rc = -1;
+                break;
+            }
+            copy_str(section, sizeof(section), sec_tmp);
+            continue;
+        }
+        if (!section[0]) {
+            rc = -1;
+            break;
+        }
+        char *eq = strchr(buf, '=');
+        if (!eq) {
+            rc = -1;
+            break;
+        }
+        *eq = '\0';
+        char *key = buf;
+        char *val = eq + 1;
+        trim_ws(key);
+        trim_ws(val);
+        if (!key[0]) {
+            rc = -1;
+            break;
+        }
+        if (set_ini_key_at(sys_fd, "ppsspp.ini", section, key, val, 1) != 0) {
+            rc = -1;
+            break;
+        }
+    }
+
+    if (ferror(in) != 0) {
+        rc = -1;
+    }
+    if (fclose(in) != 0) {
+        rc = -1;
+    }
+    return rc;
+}
+
+int ppsspp_apply_save_config_with_profiles(const char *save_dir,
+                                           const char *browse_dir,
+                                           const char *gizlet_lang,
+                                           const char *input_sh_text,
+                                           const char *profiles_dir,
+                                           const char *compatible_buf,
+                                           size_t compatible_len,
+                                           char *selected_profile,
+                                           size_t selected_profile_sz) {
+    if (selected_profile && selected_profile_sz > 0) {
+        selected_profile[0] = '\0';
+    }
     int save_fd = safe_open_dir_root(save_dir);
     if (save_fd < 0) return -1;
 
@@ -991,18 +1166,52 @@ int ppsspp_apply_save_config(const char *save_dir, const char *browse_dir,
     const char *browse = (browse_dir && browse_dir[0]) ? browse_dir : "/game/";
 
     int rc = -1;
+    /* Mandatory Gizlet-managed keys are written first so profiles cannot override them. */
     if (set_ini_key_at(sys_fd, "ppsspp.ini", "General", "CheckForNewVersion", "False", 0) != 0) goto out;
     if (set_ini_key_at(sys_fd, "ppsspp.ini", "General", "Language", lang, 0) != 0) goto out;
     if (set_ini_key_at(sys_fd, "ppsspp.ini", "General", "CurrentDirectory", browse, 0) != 0) goto out;
-    if (set_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "GraphicsBackend", "0 (OPENGL)", 1) != 0) goto out;
-    if (set_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "InternalResolution", "1", 1) != 0) goto out;
     if (set_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "FullScreen", "True", 0) != 0) goto out;
     if (set_ini_key_at(sys_fd, "ppsspp.ini", "SystemParam", "ButtonPreference", button_pref, 0) != 0) goto out;
     if (set_ini_key_at(sys_fd, "ppsspp.ini", "Control", "AnalogDeadzone", cfg.deadzone, 0) != 0) goto out;
+
+    /* Apply board/SoC profile defaults strictly for missing keys (never clobbering user edits). */
+    char profile_name[160] = "";
+    if (profiles_dir && profiles_dir[0]) {
+        int prof_fd = safe_open_dir_root(profiles_dir);
+        if (prof_fd < 0) {
+            if (errno != ENOENT) {
+                goto out;
+            }
+        } else {
+            int matched = select_profile_at(prof_fd, compatible_buf, compatible_len,
+                                            profile_name, sizeof(profile_name));
+            int prc = 0;
+            if (matched > 0) {
+                prc = apply_profile_at(sys_fd, prof_fd, profile_name);
+            }
+            close(prof_fd);
+            if (prc != 0) {
+                goto out;
+            }
+            if (matched > 0 && selected_profile && selected_profile_sz > 0) {
+                copy_str(selected_profile, selected_profile_sz, profile_name);
+            }
+        }
+    }
+
+    /* Guarantee baseline OpenGL + 1x defaults even if a profile omitted them. */
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "GraphicsBackend", "0 (OPENGL)", 1) != 0) goto out;
+    if (set_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "InternalResolution", "1", 1) != 0) goto out;
 
     rc = write_controls_ini_at(sys_fd, "controls.ini", &cfg);
 
 out:
     close(sys_fd);
     return rc;
+}
+
+int ppsspp_apply_save_config(const char *save_dir, const char *browse_dir,
+                             const char *gizlet_lang, const char *input_sh_text) {
+    return ppsspp_apply_save_config_with_profiles(save_dir, browse_dir, gizlet_lang, input_sh_text,
+                                                  NULL, NULL, 0, NULL, 0);
 }

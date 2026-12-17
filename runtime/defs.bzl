@@ -267,6 +267,8 @@ def _runtime_sqfs_impl(ctx):
         ctx.file.ppsspp_copyright: "ppsspp.copyright",
         ctx.file.launch_bin: "launch",
     }
+    for p in ctx.files.profiles:
+        inputs[p] = "profiles/" + p.basename
     krun_action(
         ctx,
         root_disk = ctx.file.sysroot,
@@ -294,6 +296,7 @@ runtime_sqfs = rule(
         "ppsspp_assets": attr.label(mandatory = True, allow_single_file = [".tar"]),
         "ppsspp_copyright": attr.label(mandatory = True, allow_single_file = True),
         "launch_bin": attr.label(mandatory = True, allow_single_file = True),
+        "profiles": attr.label_list(allow_files = [".ini"]),
         "script": attr.label(default = Label(":build_runtime.sh"), allow_single_file = True),
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = SOURCE_DATE_EPOCH),

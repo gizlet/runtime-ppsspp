@@ -255,6 +255,102 @@ int main(void) {
     snprintf(victim_ini, sizeof(victim_ini), "%s/ppsspp.ini", victim_dir);
     assert(access(victim_ini, F_OK) != 0);
 
+    /* 9. Per-SoC/board default profile matching, fallback, symlink/traversal rejection, and user-edit preservation. */
+    char prof_dir[512];
+    snprintf(prof_dir, sizeof(prof_dir), "%s/profiles", dir);
+    assert(mkdir(prof_dir, 0755) == 0);
+
+    char pfile[600];
+    snprintf(pfile, sizeof(pfile), "%s/default.ini", prof_dir);
+    FILE *pf = fopen(pfile, "wb");
+    assert(pf != NULL);
+    fputs("# fallback profile\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 2\nFullScreen = False\n", pf);
+    assert(fclose(pf) == 0);
+
+    snprintf(pfile, sizeof(pfile), "%s/rockchip,rk3326.ini", prof_dir);
+    pf = fopen(pfile, "wb");
+    assert(pf != NULL);
+    fputs("[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\nBloomHack = 2\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
+    assert(fclose(pf) == 0);
+
+    snprintf(pfile, sizeof(pfile), "%s/gameconsole,r36s-v20.ini", prof_dir);
+    pf = fopen(pfile, "wb");
+    assert(pf != NULL);
+    fputs("[Graphics]\nInternalResolution = 1\nBloomHack = 3\n", pf);
+    assert(fclose(pf) == 0);
+
+    /* Symlinked profile inside profiles_dir must be ignored (never followed). */
+    snprintf(pfile, sizeof(pfile), "%s/bad,symlink.ini", prof_dir);
+    assert(symlink(victim_file, pfile) == 0);
+
+    char matched[160] = "";
+    const char dt_r36s[] = "gameconsole,r36s-v20\0gameconsole,eeclone\0rockchip,rk3326\0";
+    assert(ppsspp_select_profile(prof_dir, dt_r36s, sizeof(dt_r36s), matched, sizeof(matched)) == 1);
+    assert(strcmp(matched, "gameconsole,r36s-v20.ini") == 0);
+
+    const char dt_g80c[] = "gameconsole,g80c\0gameconsole,eeclone\0rockchip,rk3326\0";
+    assert(ppsspp_select_profile(prof_dir, dt_g80c, sizeof(dt_g80c), matched, sizeof(matched)) == 1);
+    assert(strcmp(matched, "rockchip,rk3326.ini") == 0);
+
+    const char dt_traversal[] = "../escape\0/etc/passwd\0.hidden\0bad,symlink\0rockchip,rk3326\0";
+    assert(ppsspp_select_profile(prof_dir, dt_traversal, sizeof(dt_traversal), matched, sizeof(matched)) == 1);
+    assert(strcmp(matched, "rockchip,rk3326.ini") == 0);
+
+    const char dt_unknown[] = "vendor,future-soc\0";
+    assert(ppsspp_select_profile(prof_dir, dt_unknown, sizeof(dt_unknown), matched, sizeof(matched)) == 1);
+    assert(strcmp(matched, "default.ini") == 0);
+
+    assert(ppsspp_select_profile(prof_dir, NULL, 0, matched, sizeof(matched)) == 1);
+    assert(strcmp(matched, "default.ini") == 0);
+
+    /* Apply RK3326 profile into a fresh save dir, verify defaults seeded & user edits preserved. */
+    char save_rk[512];
+    snprintf(save_rk, sizeof(save_rk), "%s/save_rk3326", dir);
+    assert(mkdir(save_rk, 0755) == 0);
+    assert(ppsspp_apply_save_config_with_profiles(save_rk, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_g80c, sizeof(dt_g80c),
+                                                  matched, sizeof(matched)) == 0);
+    assert(strcmp(matched, "rockchip,rk3326.ini") == 0);
+
+    char rk_ini_path[600];
+    snprintf(rk_ini_path, sizeof(rk_ini_path), "%s/PSP/SYSTEM/ppsspp.ini", save_rk);
+    char *rk_ini = read_entire_file(rk_ini_path);
+    assert_contains(rk_ini, "AnisotropyLevel = 0\n");
+    assert_contains(rk_ini, "VerticalSync = False\n");
+    assert_contains(rk_ini, "BloomHack = 2\n");
+    assert_contains(rk_ini, "FrameSkip = 1\n");
+    assert_contains(rk_ini, "AutoFrameSkip = True\n");
+    assert_contains(rk_ini, "FullScreen = True\n");
+    free(rk_ini);
+
+    /* User edits FrameSkip = 0 and VerticalSync = True -> must be preserved across relaunch. */
+    assert(ppsspp_set_ini_key(rk_ini_path, "Graphics", "FrameSkip", "0", 0) == 0);
+    assert(ppsspp_set_ini_key(rk_ini_path, "Graphics", "VerticalSync", "True", 0) == 0);
+    assert(ppsspp_apply_save_config_with_profiles(save_rk, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_g80c, sizeof(dt_g80c),
+                                                  matched, sizeof(matched)) == 0);
+    rk_ini = read_entire_file(rk_ini_path);
+    assert_contains(rk_ini, "FrameSkip = 0\n");
+    assert_contains(rk_ini, "VerticalSync = True\n");
+    assert_contains(rk_ini, "AnisotropyLevel = 0\n");
+    free(rk_ini);
+
+    /* Apply default.ini fallback -> FullScreen = True mandatory key must NOT be overwritten by profile's False. */
+    char save_def[512];
+    snprintf(save_def, sizeof(save_def), "%s/save_default", dir);
+    assert(mkdir(save_def, 0755) == 0);
+    assert(ppsspp_apply_save_config_with_profiles(save_def, "/game/", "en_US", sh_default,
+                                                  prof_dir, dt_unknown, sizeof(dt_unknown),
+                                                  matched, sizeof(matched)) == 0);
+    assert(strcmp(matched, "default.ini") == 0);
+    char def_ini_path[600];
+    snprintf(def_ini_path, sizeof(def_ini_path), "%s/PSP/SYSTEM/ppsspp.ini", save_def);
+    char *def_ini = read_entire_file(def_ini_path);
+    assert_contains(def_ini, "InternalResolution = 2\n");
+    assert_contains(def_ini, "FullScreen = True\n");
+    assert(strstr(def_ini, "FullScreen = False") == NULL);
+    free(def_ini);
+
     /* Cleanup temp directory */
     char cmd[600];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
