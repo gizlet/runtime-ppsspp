@@ -27,3 +27,12 @@ Starting with runtime 2.0.4, the build backports upstream PPSSPP 2.0.1 Mali/Open
 Starting with runtime 2.0.5, `runtime.sqfs` ships per-SoC/board PPSSPP default profiles under `/usr/share/gizlet-ppsspp/profiles/` (`default.ini`, `rockchip,rk3326.ini`, `rockchip,px30.ini`). At launch, `bin/launch` reads the host Device Tree `/sys/firmware/devicetree/base/compatible` list (ordered most-specific board to SoC, overridable with `GIZLET_PPSSPP_COMPATIBLE` for testing), selects the first matching `<compatible>.ini` or falls back to `default.ini`, and applies keys only when missing from `/save/PSP/SYSTEM/ppsspp.ini` so user changes made inside PPSSPP are always preserved.
 
 For RK3326 / PX30 (Cortex-A35 + Mali-G31 Panfrost), `rockchip,rk3326.ini` seeds `AnisotropyLevel = 0`, `VerticalSync = False`, `BloomHack = 2`, `FrameSkip = 1`, and `AutoFrameSkip = True` alongside `GraphicsBackend = 0 (OPENGL)` and `InternalResolution = 1`. PPSSPP is also compiled with `-march=armv8-a -mtune=cortex-a35 -O3` (universal ARMv8-A ISA, tuned for in-order Cortex-A35 scheduling).
+
+## Automatic one-time profile migration (2.0.6)
+
+Starting with runtime 2.0.6, `bin/launch` records the applied profile and revision (`<profile>:<revision>`, from `[GizletProfile]` `Revision`) in `/save/PSP/SYSTEM/.gizlet-profile`. When an existing save has no `.gizlet-profile` stamp yet (for example, saves created under 2.0.4 or earlier) or its stamp differs from the matched profile/revision, `bin/launch` runs a one-time migration before starting PPSSPP:
+
+- Missing keys are seeded from the matched profile.
+- Existing keys that still hold PPSSPP 2.0's untouched upstream defaults (`AnisotropyLevel = 4`, `VerticalSync = True`, `BloomHack = 0`, and paired `FrameSkip = 0` with `AutoFrameSkip = False`) are upgraded to the matched profile's defaults.
+- Any key already customized by the user (including either half of the `FrameSkip` / `AutoFrameSkip` pair) is preserved untouched.
+- Once `.gizlet-profile` matches the current `<profile>:<revision>`, subsequent launches never re-migrate those keys, so reverting any setting inside PPSSPP always sticks.

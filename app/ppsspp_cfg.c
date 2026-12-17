@@ -40,6 +40,17 @@ static int ci_starts_with(const char *s, const char *prefix) {
     return 1;
 }
 
+static int ci_equals(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 const char *ppsspp_lang_from_env(const char *gizlet_lang) {
     if (!gizlet_lang || !gizlet_lang[0]) {
         return "en_US";
@@ -470,6 +481,93 @@ static void trim_ws(char *s) {
     if (start > 0) {
         memmove(s, s + start, len - start + 1);
     }
+}
+
+/*
+ * Look up the first occurrence of key in [section] inside an INI file.
+ * Returns:
+ *   1  if found and value copied into out
+ *   2  if found but line/value exceeded buffer capacity (treated as non-default)
+ *   0  if file or key does not exist
+ *  -1  on I/O or symlink error
+ */
+static int get_ini_key_at(int dirfd, const char *filename, const char *section,
+                          const char *key, char *out, size_t out_sz) {
+    if (out && out_sz > 0) {
+        out[0] = '\0';
+    }
+    int open_err = 0;
+    FILE *in = safe_read_open_at(dirfd, filename, &open_err);
+    if (open_err) {
+        return -1;
+    }
+    if (!in) {
+        return 0;
+    }
+
+    int in_sec = 0;
+    size_t key_len = strlen(key);
+    char buf[4096];
+    size_t idx = 0;
+    int rc = 0;
+
+    while (fgets(buf, sizeof(buf), in)) {
+        size_t raw_len = strlen(buf);
+        int truncated = (raw_len == sizeof(buf) - 1 && buf[raw_len - 1] != '\n' && !feof(in));
+        if (truncated) {
+            int ch;
+            while ((ch = fgetc(in)) != '\n' && ch != EOF) {}
+        }
+        if (idx == 0 && (unsigned char)buf[0] == 0xEF &&
+            (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) {
+            memmove(buf, buf + 3, strlen(buf + 3) + 1);
+        }
+        idx++;
+        trim_ws(buf);
+        size_t len = strlen(buf);
+        if (len >= 2 && buf[0] == '[' && buf[len - 1] == ']' && !truncated) {
+            buf[len - 1] = '\0';
+            in_sec = (strcmp(buf + 1, section) == 0);
+            continue;
+        }
+        if (truncated && buf[0] == '[') {
+            in_sec = 0;
+            continue;
+        }
+        if (in_sec && strncmp(buf, key, key_len) == 0) {
+            const char *after = buf + key_len;
+            while (*after == ' ' || *after == '\t') {
+                after++;
+            }
+            if (*after == '=') {
+                if (truncated) {
+                    rc = 2;
+                    break;
+                }
+                char val_tmp[4096];
+                copy_str(val_tmp, sizeof(val_tmp), after + 1);
+                trim_ws(val_tmp);
+                if (out && out_sz > 0) {
+                    if (strlen(val_tmp) >= out_sz) {
+                        rc = 2;
+                        break;
+                    }
+                    copy_str(out, out_sz, val_tmp);
+                }
+                rc = 1;
+                break;
+            }
+        }
+    }
+
+    int read_err = ferror(in) != 0;
+    if (fclose(in) != 0 || read_err) {
+        if (out && out_sz > 0) {
+            out[0] = '\0';
+        }
+        return -1;
+    }
+    return rc;
 }
 
 static int set_ini_key_at(int dirfd, const char *filename, const char *section,
@@ -1055,7 +1153,57 @@ int ppsspp_select_profile(const char *profiles_dir,
     return matched;
 }
 
-static int apply_profile_at(int sys_fd, int prof_fd, const char *profile_name) {
+#define PPSSPP_PROFILE_STAMP_FILE ".gizlet-profile"
+
+struct profile_entry {
+    char *section;
+    char *key;
+    char *value;
+};
+
+struct profile_data {
+    char revision[64];
+    struct profile_entry *entries;
+    size_t count;
+    size_t cap;
+};
+
+static void profile_data_free(struct profile_data *pd) {
+    if (!pd) {
+        return;
+    }
+    for (size_t i = 0; i < pd->count; i++) {
+        free(pd->entries[i].section);
+        free(pd->entries[i].key);
+        free(pd->entries[i].value);
+    }
+    free(pd->entries);
+    pd->entries = NULL;
+    pd->count = 0;
+    pd->cap = 0;
+}
+
+static int is_valid_profile_revision(const char *rev) {
+    if (!rev || !rev[0]) {
+        return 0;
+    }
+    size_t len = strlen(rev);
+    if (len > 32) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)rev[i];
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int load_profile_at(int prof_fd, const char *profile_name, struct profile_data *out_prof) {
+    memset(out_prof, 0, sizeof(*out_prof));
+    copy_str(out_prof->revision, sizeof(out_prof->revision), "1");
+
     int io_err = 0;
     FILE *in = safe_read_open_at(prof_fd, profile_name, &io_err);
     if (!in || io_err) {
@@ -1113,10 +1261,42 @@ static int apply_profile_at(int sys_fd, int prof_fd, const char *profile_name) {
             rc = -1;
             break;
         }
-        if (set_ini_key_at(sys_fd, "ppsspp.ini", section, key, val, 1) != 0) {
+        if (strcmp(section, "GizletProfile") == 0) {
+            if (strcmp(key, "Revision") == 0) {
+                if (!is_valid_profile_revision(val)) {
+                    rc = -1;
+                    break;
+                }
+                copy_str(out_prof->revision, sizeof(out_prof->revision), val);
+                continue;
+            }
             rc = -1;
             break;
         }
+        if (out_prof->count == out_prof->cap) {
+            size_t next_cap = out_prof->cap ? out_prof->cap * 2 : 16;
+            struct profile_entry *next = realloc(out_prof->entries, next_cap * sizeof(*next));
+            if (!next) {
+                rc = -1;
+                break;
+            }
+            out_prof->entries = next;
+            out_prof->cap = next_cap;
+        }
+        char *sdup = strdup(section);
+        char *kdup = strdup(key);
+        char *vdup = strdup(val);
+        if (!sdup || !kdup || !vdup) {
+            free(sdup);
+            free(kdup);
+            free(vdup);
+            rc = -1;
+            break;
+        }
+        out_prof->entries[out_prof->count].section = sdup;
+        out_prof->entries[out_prof->count].key = kdup;
+        out_prof->entries[out_prof->count].value = vdup;
+        out_prof->count++;
     }
 
     if (ferror(in) != 0) {
@@ -1125,6 +1305,176 @@ static int apply_profile_at(int sys_fd, int prof_fd, const char *profile_name) {
     if (fclose(in) != 0) {
         rc = -1;
     }
+    if (rc != 0) {
+        profile_data_free(out_prof);
+    }
+    return rc;
+}
+
+static int read_profile_stamp_at(int sys_fd, char *out, size_t out_sz) {
+    if (out && out_sz > 0) {
+        out[0] = '\0';
+    }
+    int io_err = 0;
+    FILE *in = safe_read_open_at(sys_fd, PPSSPP_PROFILE_STAMP_FILE, &io_err);
+    if (io_err) {
+        return -1;
+    }
+    if (!in) {
+        return 0;
+    }
+
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, in);
+    int read_err = ferror(in) != 0;
+    int extra = (n == sizeof(buf) - 1 && fgetc(in) != EOF);
+    if (ferror(in) != 0) {
+        read_err = 1;
+    }
+    if (fclose(in) != 0 || read_err) {
+        return -1;
+    }
+    if (extra || memchr(buf, '\0', n) != NULL) {
+        return 1;
+    }
+    buf[n] = '\0';
+    if (n >= 3 && (unsigned char)buf[0] == 0xEF &&
+        (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) {
+        memmove(buf, buf + 3, strlen(buf + 3) + 1);
+    }
+    trim_ws(buf);
+    if (out && out_sz > 0) {
+        copy_str(out, out_sz, buf);
+    }
+    return 1;
+}
+
+static int write_profile_stamp_at(int sys_fd, const char *stamp) {
+    char tmp_name[256];
+    FILE *out = NULL;
+    if (safe_create_tmp_at(sys_fd, "gizlet_profile", tmp_name, sizeof(tmp_name), &out) != 0) {
+        return -1;
+    }
+    if (fprintf(out, "%s\n", stamp) < 0) {
+        fclose(out);
+        unlinkat(sys_fd, tmp_name, 0);
+        return -1;
+    }
+    return safe_finish_replace_at(sys_fd, tmp_name, PPSSPP_PROFILE_STAMP_FILE, out);
+}
+
+/*
+ * Keys that PPSSPP 2.0 writes with desktop-oriented upstream defaults on first run.
+ * During a one-time profile migration (when .gizlet-profile is absent or differs from
+ * the selected <profile>:<revision>), these keys are upgraded ONLY if they still hold
+ * PPSSPP 2.0's untouched upstream default; any user-customized value is preserved.
+ */
+static int is_upstream_default_migratable(const char *section, const char *key,
+                                          const char *cur_val, int frameskip_pair_untouched) {
+    if (strcmp(section, "Graphics") != 0) {
+        return 0;
+    }
+    if (strcmp(key, "AnisotropyLevel") == 0) {
+        return strcmp(cur_val, "4") == 0;
+    }
+    if (strcmp(key, "VerticalSync") == 0) {
+        return ci_equals(cur_val, "True");
+    }
+    if (strcmp(key, "BloomHack") == 0) {
+        return strcmp(cur_val, "0") == 0;
+    }
+    if (strcmp(key, "FrameSkip") == 0) {
+        return frameskip_pair_untouched && strcmp(cur_val, "0") == 0;
+    }
+    if (strcmp(key, "AutoFrameSkip") == 0) {
+        return frameskip_pair_untouched && ci_equals(cur_val, "False");
+    }
+    return 0;
+}
+
+static int apply_profile_at(int sys_fd, int prof_fd, const char *profile_name) {
+    struct profile_data prof;
+    if (load_profile_at(prof_fd, profile_name, &prof) != 0) {
+        return -1;
+    }
+
+    char expected_stamp[256];
+    int sn = snprintf(expected_stamp, sizeof(expected_stamp), "%s:%s", profile_name, prof.revision);
+    if (sn < 0 || (size_t)sn >= sizeof(expected_stamp)) {
+        profile_data_free(&prof);
+        return -1;
+    }
+
+    char cur_stamp[256];
+    int stamp_rc = read_profile_stamp_at(sys_fd, cur_stamp, sizeof(cur_stamp));
+    if (stamp_rc < 0) {
+        profile_data_free(&prof);
+        return -1;
+    }
+
+    int migrate = (stamp_rc == 0 || strcmp(cur_stamp, expected_stamp) != 0);
+    int frameskip_pair_untouched = 0;
+    int rc = 0;
+
+    if (migrate) {
+        /* Snapshot FrameSkip & AutoFrameSkip together before modifying either key so
+           user customization of either half (e.g. FrameSkip = 2 with AutoFrameSkip = False)
+           preserves both halves untouched. */
+        char fs_val[64];
+        char afs_val[64];
+        int fs_rc = get_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "FrameSkip",
+                                   fs_val, sizeof(fs_val));
+        int afs_rc = get_ini_key_at(sys_fd, "ppsspp.ini", "Graphics", "AutoFrameSkip",
+                                    afs_val, sizeof(afs_val));
+        if (fs_rc < 0 || afs_rc < 0) {
+            profile_data_free(&prof);
+            return -1;
+        }
+        int fs_untouched = (fs_rc == 0) || (fs_rc == 1 && strcmp(fs_val, "0") == 0);
+        int afs_untouched = (afs_rc == 0) || (afs_rc == 1 && ci_equals(afs_val, "False"));
+        frameskip_pair_untouched = fs_untouched && afs_untouched;
+    }
+
+    for (size_t i = 0; i < prof.count; i++) {
+        const struct profile_entry *e = &prof.entries[i];
+        if (!migrate) {
+            if (set_ini_key_at(sys_fd, "ppsspp.ini", e->section, e->key, e->value, 1) != 0) {
+                rc = -1;
+                break;
+            }
+            continue;
+        }
+
+        char cur_val[512];
+        int cur_rc = get_ini_key_at(sys_fd, "ppsspp.ini", e->section, e->key,
+                                    cur_val, sizeof(cur_val));
+        if (cur_rc < 0) {
+            rc = -1;
+            break;
+        }
+        if (cur_rc == 0) {
+            if (set_ini_key_at(sys_fd, "ppsspp.ini", e->section, e->key, e->value, 1) != 0) {
+                rc = -1;
+                break;
+            }
+        } else if (cur_rc == 1 &&
+                   is_upstream_default_migratable(e->section, e->key, cur_val,
+                                                  frameskip_pair_untouched) &&
+                   strcmp(cur_val, e->value) != 0) {
+            if (set_ini_key_at(sys_fd, "ppsspp.ini", e->section, e->key, e->value, 0) != 0) {
+                rc = -1;
+                break;
+            }
+        }
+    }
+
+    if (rc == 0 && migrate) {
+        if (write_profile_stamp_at(sys_fd, expected_stamp) != 0) {
+            rc = -1;
+        }
+    }
+
+    profile_data_free(&prof);
     return rc;
 }
 
@@ -1174,7 +1524,7 @@ int ppsspp_apply_save_config_with_profiles(const char *save_dir,
     if (set_ini_key_at(sys_fd, "ppsspp.ini", "SystemParam", "ButtonPreference", button_pref, 0) != 0) goto out;
     if (set_ini_key_at(sys_fd, "ppsspp.ini", "Control", "AnalogDeadzone", cfg.deadzone, 0) != 0) goto out;
 
-    /* Apply board/SoC profile defaults strictly for missing keys (never clobbering user edits). */
+    /* Apply board/SoC profile defaults (and one-time upstream-default migration per profile:revision). */
     char profile_name[160] = "";
     if (profiles_dir && profiles_dir[0]) {
         int prof_fd = safe_open_dir_root(profiles_dir);
