@@ -689,6 +689,20 @@ static int can_switch_to_nobody(void) {
     return 1;
 }
 
+static void add_dev_group(gid_t gid, gid_t *groups, size_t *n_groups, size_t max_groups) {
+    if (gid == 0) {
+        return;
+    }
+    for (size_t i = 0; i < *n_groups; i++) {
+        if (groups[i] == gid) {
+            return;
+        }
+    }
+    if (*n_groups < max_groups) {
+        groups[(*n_groups)++] = gid;
+    }
+}
+
 static void collect_dev_groups(const char *dir, gid_t *groups, size_t *n_groups, size_t max_groups) {
     DIR *d = opendir(dir);
     if (!d) {
@@ -703,19 +717,17 @@ static void collect_dev_groups(const char *dir, gid_t *groups, size_t *n_groups,
         snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
         struct stat st;
         if (stat(p, &st) == 0 && S_ISCHR(st.st_mode) && st.st_gid != 0) {
-            int seen = 0;
-            for (size_t i = 0; i < *n_groups; i++) {
-                if (groups[i] == st.st_gid) {
-                    seen = 1;
-                    break;
-                }
-            }
-            if (!seen && *n_groups < max_groups) {
-                groups[(*n_groups)++] = st.st_gid;
-            }
+            add_dev_group(st.st_gid, groups, n_groups, max_groups);
         }
     }
     closedir(d);
+}
+
+static void collect_sock_group(const char *path, gid_t *groups, size_t *n_groups, size_t max_groups) {
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_gid != 0) {
+        add_dev_group(st.st_gid, groups, n_groups, max_groups);
+    }
 }
 
 static int wait_child_forwarding(pid_t pid) {
@@ -982,6 +994,7 @@ int main(int argc, char **argv) {
         collect_dev_groups("/dev/dri", dev_groups, &n_dev_groups, 32);
         collect_dev_groups("/dev/input", dev_groups, &n_dev_groups, 32);
         collect_dev_groups("/dev/snd", dev_groups, &n_dev_groups, 32);
+        collect_sock_group("/run/pipewire/pipewire-0", dev_groups, &n_dev_groups, 32);
     }
 
     char stage_base[PATH_MAX] = "";
@@ -1176,6 +1189,33 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        struct stat pw_st;
+        if (stat("/run/pipewire", &pw_st) == 0 && S_ISDIR(pw_st.st_mode)) {
+            int pn = snprintf(p, sizeof(p), "%s/run/pipewire", root_dir);
+            if (pn < 0 || (size_t)pn >= sizeof(p)) {
+                fprintf(stderr, "launch: /run/pipewire target path too long\n");
+                return 1;
+            }
+            if (mkdir_p(p, 0755) != 0) {
+                perror("launch: mkdir /run/pipewire");
+                return 1;
+            }
+            if (bind_ro_recursive("/run/pipewire", p,
+                                  MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                                  in_userns, 1) != 0) {
+                int saved_errno = errno;
+                umount2(p, MNT_DETACH);
+                rmdir(p);
+                if (!in_userns && saved_errno != ENOENT) {
+                    errno = saved_errno;
+                    perror("launch: bind /run/pipewire");
+                    return 1;
+                }
+            }
+        }
+    }
+
     /* Bind Runtime 1 and map /lib/ld-linux-aarch64.so.1 -> Runtime 1 loader. */
     char rt1_dst[PATH_MAX + 64];
     snprintf(rt1_dst, sizeof(rt1_dst), "%s/data/device/runtime/1", root_dir);
@@ -1301,7 +1341,7 @@ int main(int argc, char **argv) {
     if (asprintf(&env_vdrv, "SDL_VIDEO_DRIVER=%s", (sdl_vdrv && sdl_vdrv[0]) ? sdl_vdrv : "kmsdrm") < 0) _exit(1);
     if (asprintf(&env_adrv, "SDL_AUDIO_DRIVER=%s", (sdl_adrv && sdl_adrv[0]) ? sdl_adrv : "alsa") < 0) _exit(1);
 
-    char *child_env[24];
+    char *child_env[40];
     int ei = 0;
     child_env[ei++] = "PATH=/usr/lib/ppsspp:/usr/bin:/bin";
     child_env[ei++] = "HOME=/save";
@@ -1313,6 +1353,10 @@ int main(int argc, char **argv) {
     child_env[ei++] = env_adrv;
     child_env[ei++] = "ALSA_CONFIG_DIR=/data/device/runtime/1/share/alsa";
     child_env[ei++] = "ALSA_CONFIG_PATH=/data/device/runtime/1/share/alsa/alsa.conf";
+    child_env[ei++] = "PIPEWIRE_RUNTIME_DIR=/run/pipewire";
+    child_env[ei++] = "PIPEWIRE_CONFIG_DIR=/data/device/runtime/1/share/pipewire";
+    child_env[ei++] = "PIPEWIRE_MODULE_DIR=/data/device/runtime/1/lib/pipewire-0.3";
+    child_env[ei++] = "SPA_PLUGIN_DIR=/data/device/runtime/1/lib/spa-0.2";
     child_env[ei++] = "LIBGL_DRIVERS_PATH=/data/device/runtime/1/lib/dri";
     child_env[ei++] = "GBM_BACKENDS_PATH=/data/device/runtime/1/lib/gbm";
     child_env[ei++] = "__EGL_VENDOR_LIBRARY_DIRS=/data/device/runtime/1/share/glvnd/egl_vendor.d";
@@ -1334,6 +1378,36 @@ int main(int argc, char **argv) {
                access("/data/device/runtime/1/lib/libc.so.6", R_OK) == 0 ? 1 : 0,
                game_ro,
                selected_profile[0] ? selected_profile : "none");
+        fflush(stdout);
+        _exit(0);
+    }
+    if (dry_run_env && strcmp(dry_run_env, "env") == 0) {
+        struct stat pw_st;
+        struct stat sock_st;
+        int pw_dir = (stat("/run/pipewire", &pw_st) == 0 && S_ISDIR(pw_st.st_mode)) ? 1 : 0;
+        int pw_sock = (stat("/run/pipewire/pipewire-0", &sock_st) == 0 && S_ISSOCK(sock_st.st_mode)) ? 1 : 0;
+        int pw_ro_flags = 0;
+        if (pw_dir) {
+            struct statvfs psv;
+            if (statvfs("/run/pipewire", &psv) == 0 &&
+                (psv.f_flag & ST_RDONLY) != 0 &&
+                (psv.f_flag & ST_NOSUID) != 0 &&
+                (psv.f_flag & ST_NODEV) != 0 &&
+                (psv.f_flag & ST_NOEXEC) != 0) {
+                pw_ro_flags = 1;
+            }
+        }
+        printf("PW_DIR=%d\nPW_SOCK=%d\nPW_RO_FLAGS=%d\n", pw_dir, pw_sock, pw_ro_flags);
+        gid_t supp[64];
+        int ng = getgroups(64, supp);
+        printf("GROUPS=");
+        for (int i = 0; i < ng; i++) {
+            printf("%s%u", i ? "," : "", (unsigned)supp[i]);
+        }
+        printf("\n");
+        for (int i = 0; child_env[i]; i++) {
+            printf("ENV %s\n", child_env[i]);
+        }
         fflush(stdout);
         _exit(0);
     }

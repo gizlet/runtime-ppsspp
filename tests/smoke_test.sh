@@ -352,7 +352,12 @@ SPACE_GAME="/tmp/My PSP Game"
 rm -rf "$USER_SAVE" "$SPACE_GAME"
 mkdir -p "$USER_SAVE" "$SPACE_GAME"
 NOATIME_CLEANUP=0
+CREATED_PW_DIR=0
 cleanup_space_mount() {
+    if [ "$CREATED_PW_DIR" -eq 1 ]; then
+        rm -rf /run/pipewire 2>/dev/null || true
+        CREATED_PW_DIR=0
+    fi
     if [ "$NOATIME_CLEANUP" -eq 1 ]; then
         umount "$SPACE_GAME" 2>/dev/null || true
         NOATIME_CLEANUP=0
@@ -565,6 +570,73 @@ if [ "$lock_released" -ne 1 ]; then
     exit 1
 fi
 echo "PASS: bin/launch container, Memory Stick isolation, gizlet input resolve, SIGTERM cleanup (rc=$sig_rc), and SIGKILL child cleanup"
+
+# Verify PipeWire environment variables, optional /run/pipewire ro bind mount, and socket group forwarding.
+PW_ENV_SAVE=/tmp/fake-save-pw-env
+rm -rf "$PW_ENV_SAVE"
+mkdir -p "$PW_ENV_SAVE"
+pw_env_out=$(PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_PPSSPP_DRY_RUN=env \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$PW_ENV_SAVE")
+for expected_env in \
+    'ENV PIPEWIRE_RUNTIME_DIR=/run/pipewire' \
+    'ENV PIPEWIRE_CONFIG_DIR=/data/device/runtime/1/share/pipewire' \
+    'ENV PIPEWIRE_MODULE_DIR=/data/device/runtime/1/lib/pipewire-0.3' \
+    'ENV SPA_PLUGIN_DIR=/data/device/runtime/1/lib/spa-0.2'
+do
+    printf '%s\n' "$pw_env_out" | grep -Fxq "$expected_env" || {
+        echo "FAIL: missing '$expected_env' in child_env:" >&2
+        printf '%s\n' "$pw_env_out" >&2
+        exit 1
+    }
+done
+if [ ! -e /run/pipewire ]; then
+    printf '%s\n' "$pw_env_out" | grep -Fxq 'PW_DIR=0' || {
+        echo "FAIL: expected PW_DIR=0 when host lacks /run/pipewire" >&2
+        exit 1
+    }
+    if mkdir -p /run/pipewire 2>/dev/null; then
+        CREATED_PW_DIR=1
+        python3 - <<'PY'
+import os, pathlib, socket
+os.chmod("/run/pipewire", 0o755)
+sock_path = "/run/pipewire/pipewire-0"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.close()
+os.chmod(sock_path, 0o660)
+uid_map = pathlib.Path("/proc/self/uid_map").read_text(encoding="utf-8").split()
+if os.geteuid() == 0 and uid_map == ["0", "0", "4294967295"]:
+    os.chown(sock_path, 0, 29)
+PY
+        pw_present_out=$(PATH="$FAKE_BIN:$PATH" \
+            XDG_RUNTIME_DIR="$STAGE_CHECK" \
+            GIZLET_RUNNER_ROOT="$RT" \
+            GIZLET_RUNTIME_1="$MOCK_RT1" \
+            GIZLET_PPSSPP_DRY_RUN=env \
+            "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$PW_ENV_SAVE")
+        printf '%s\n' "$pw_present_out" | grep -Fxq 'PW_DIR=1' || { echo "FAIL: expected PW_DIR=1" >&2; exit 1; }
+        printf '%s\n' "$pw_present_out" | grep -Fxq 'PW_SOCK=1' || { echo "FAIL: expected PW_SOCK=1" >&2; exit 1; }
+        printf '%s\n' "$pw_present_out" | grep -Fxq 'PW_RO_FLAGS=1' || {
+            echo "FAIL: expected PW_RO_FLAGS=1 (ro,nosuid,nodev,noexec):" >&2
+            printf '%s\n' "$pw_present_out" >&2
+            exit 1
+        }
+        if python3 -c 'import os, pathlib, sys; sys.exit(0 if (os.geteuid() == 0 and pathlib.Path("/proc/self/uid_map").read_text().split() == ["0", "0", "4294967295"]) else 1)'; then
+            pw_groups=$(printf '%s\n' "$pw_present_out" | awk -F= '$1 == "GROUPS" { print $2 }')
+            case ",$pw_groups," in
+                *,29,*) ;;
+                *) echo "FAIL: drop_nobody groups missing pipewire socket gid 29 (got: $pw_groups)" >&2; exit 1 ;;
+            esac
+        fi
+        rm -rf /run/pipewire
+        CREATED_PW_DIR=0
+    fi
+fi
+echo "PASS: PipeWire env vars, optional /run/pipewire ro bind mount, and socket group forwarding"
 
 # Also verify path-traversal rejection and missing arg errors.
 if "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=../etc/passwd --save="$FAKE_SAVE" 2>/dev/null; then
