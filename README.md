@@ -2,37 +2,85 @@
 
 Package ID: `io.gizlet.runtime-ppsspp` (`kind = "runtime"`, Schema 3)
 
-Shared `kind = "runtime"` PPSSPP v2.0 runtime (`io.gizlet.runtime-ppsspp`) built from pinned upstream PPSSPP v2.0 source with minimal SDL3 (KMSDRM/EGL/GLES/ALSA), reusing Gizlet OS `Runtime 1` (`20261208T000000Z` forky snapshot) without bundling duplicate `libc6`/Mesa/ALSA.
+Shared `kind = "runtime"` PPSSPP v2.0 runtime for PSP games and homebrew, built from pinned upstream PPSSPP v2.0 source against a minimal SDL3 (KMSDRM/EGL/GLES/ALSA). It reuses Gizlet OS `Runtime 1` for glibc, Mesa, ALSA, FreeType, libpng16 and the other system libraries instead of bundling them, and requires Gizlet OS 0.11.9 or later. The Debian forky snapshot in `third_party/debian/packages.json` follows gizlet/os `runtime/packages.json`.
 
-This revision uses FreeType and PNG from Runtime 1 in Gizlet OS v0.11.9 or later ([Gizlet OS #217](https://github.com/gizlet/os/pull/217)). Update the system before installing this release on an older card. SDL3 remains in the PPSSPP package.
+Invariants for contributors: [AGENTS.md](AGENTS.md). Cross-repo runtime contract: [runtimes.md](https://github.com/gizlet/skill/blob/main/skills/gizlet-dev/references/runtimes.md).
+
+## Using it in an app
+
+A PSP homebrew app is a `kind = "app"` package that names this runtime as its `runner` and points `entry` at the content file (`.elf`, `.pbp`, `.iso` or `.cso`); no `args` are needed:
+
+```toml
+platform = "psp"
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+runner = "github.com/gizlet/runtime-ppsspp"
+entry = "rom/game.elf"
+```
+
+Gizlet OS then starts the runner as:
+
+```sh
+bin/launch run --dir=<app_dir> --entry=<relpath> --save=<save_dir> [-- <args...>]
+```
+
+`--entry` must be relative without `..`. The app directory is mounted read-only at `/game` and the save directory read-write at `/save` (PPSSPP's Memory Stick); PPSSPP runs as `PPSSPPSDL --fullscreen --pause-menu-exit --memstick=/save /game/<entry>` followed by any extra args. `bin/launch --help` and `--version` are the only other flags. The environment it reads and sets (including `/run/pipewire`, bound read-only when present, with `PIPEWIRE_*`/`SPA_PLUGIN_DIR` pointing into Runtime 1) is listed in [AGENTS.md](AGENTS.md).
 
 ## Handheld menus
 
-Press **Fn** (the controller Guide button) for the Gizlet OS system menu. Press **L2** to open PPSSPP's pause menu and **R2** to fast-forward. The default keyboard pause keys are **Z** and **Escape**. The controller Back button remains PSP Select.
+Press **Fn** (the controller Guide button) for the Gizlet OS system menu. Press **L2** to open PPSSPP's pause menu and **R2** to fast-forward. The default keyboard pause keys are **Z** and **Escape** (fast-forward: **C** and **Tab**). The controller Back button is PSP Select.
 
-Starting with runtime 2.0.3, the runner removes the previous Guide binding from Pause when the game starts. Saved games and unrelated control entries stay in place. The SDL input handler also ignores Guide so opening the system menu while navigating PPSSPP does not send a Back action.
+At every launch the runner rewrites the managed entries of `[ControlMapping]` from the Gizlet OS input mapping, so Guide is never bound to Pause; saved games and unrelated control entries stay in place. The SDL input handler also ignores Guide, so opening the system menu while navigating PPSSPP does not send a Back action.
 
-## Upstream 2.0.1 backports (2.0.4)
+## What `runtime.sqfs` contains
 
-Starting with runtime 2.0.4, the build backports upstream PPSSPP 2.0.1 Mali/OpenGL ES and low-core ARM performance and rendering fixes onto pinned `v2.0`:
+- `bin/launch`: the static C runner (`app/launch.c`, `app/ppsspp_cfg.c`).
+- `usr/lib/ppsspp/PPSSPPSDL` and its assets, compiled with `-march=armv8-a -mtune=cortex-a35 -O3` (universal ARMv8-A ISA, tuned for in-order Cortex-A35 scheduling).
+- `usr/lib/ppsspp/lib/libSDL3.so.0*`: the only bundled shared library (SDL3_ttf is linked statically); everything else resolves from Runtime 1.
+- `usr/share/gizlet-ppsspp/profiles/*.ini`: per-SoC default profiles (below).
+- `usr/share/doc/{ppsspp,sdl3,sdl3-ttf}/copyright`, plus empty mountpoints and `/etc` placeholders for the private namespace.
 
-- Skip fragment shader depth clamp (`gl_FragDepth`) on skinned draws when hardware depth clamp is unavailable (PPSSPP #23384 / `f1be663a`).
-- Copy color between distinct framebuffers with `glCopyTexSubImage2D` instead of `glCopyImageSubData` on OpenGL/GLES (PPSSPP #23464 / `9bb9b31b`).
-- Align `GLRRenderPassAction` with `Draw::RPAction` and hoist depth blits before passes that have not used depth yet (PPSSPP #23465 / `e097327b`).
-- Software-clip curved patches only at the near plane when `clip_distance` is unavailable (PPSSPP #23449 / `876ca841`).
-- Mix SAS audio on the emulation thread by default and synchronize before channel mixing when threaded (PPSSPP #23416 / `0278d26b` and #23440 / `0b85bb79`).
+The build and the smoke test reject any library Runtime 1 already provides; the full list is in [AGENTS.md](AGENTS.md).
 
-## Per-SoC default profiles & Cortex-A35 tuning (2.0.5)
+## Upstream patches
 
-Starting with runtime 2.0.5, `runtime.sqfs` ships per-SoC/board PPSSPP default profiles under `/usr/share/gizlet-ppsspp/profiles/` (`default.ini`, `rockchip,rk3326.ini`, `rockchip,px30.ini`). At launch, `bin/launch` reads the host Device Tree `/sys/firmware/devicetree/base/compatible` list (ordered most-specific board to SoC, overridable with `GIZLET_PPSSPP_COMPATIBLE` for testing), selects the first matching `<compatible>.ini` or falls back to `default.ini`, and applies keys only when missing from `/save/PSP/SYSTEM/ppsspp.ini` so user changes made inside PPSSPP are always preserved.
+The build applies these patches onto pinned PPSSPP `v2.0` (`patches/`):
 
-For RK3326 / PX30 (Cortex-A35 + Mali-G31 Panfrost), `rockchip,rk3326.ini` seeds `AnisotropyLevel = 0`, `VerticalSync = False`, `BloomHack = 2`, `FrameSkip = 1`, and `AutoFrameSkip = True` alongside `GraphicsBackend = 0 (OPENGL)` and `InternalResolution = 1`. PPSSPP is also compiled with `-march=armv8-a -mtune=cortex-a35 -O3` (universal ARMv8-A ISA, tuned for in-order Cortex-A35 scheduling).
+- Use the Gizlet Sans fonts from `GIZLET_FONT_DIR` (Runtime 1) as text fallbacks, and map the controller Guide button to nothing so Fn stays with Gizlet OS.
+- Upstream PPSSPP 2.0.1 Mali/OpenGL ES and low-core ARM performance and rendering fixes:
+  - Skip fragment shader depth clamp (`gl_FragDepth`) on skinned draws when hardware depth clamp is unavailable (PPSSPP #23384 / `f1be663a`).
+  - Copy color between distinct framebuffers with `glCopyTexSubImage2D` instead of `glCopyImageSubData` on OpenGL/GLES (PPSSPP #23464 / `9bb9b31b`).
+  - Align `GLRRenderPassAction` with `Draw::RPAction` and hoist depth blits before passes that have not used depth yet (PPSSPP #23465 / `e097327b`).
+  - Software-clip curved patches only at the near plane when `clip_distance` is unavailable (PPSSPP #23449 / `876ca841`).
+  - Mix SAS audio on the emulation thread by default and synchronize before channel mixing when threaded (PPSSPP #23416 / `0278d26b` and #23440 / `0b85bb79`).
 
-## Automatic one-time profile migration (2.0.6)
+## Per-SoC default profiles
 
-Starting with runtime 2.0.6, `bin/launch` records the applied profile and revision (`<profile>:<revision>`, from `[GizletProfile]` `Revision`) in `/save/PSP/SYSTEM/.gizlet-profile`. When an existing save has no `.gizlet-profile` stamp yet (for example, saves created under 2.0.4 or earlier) or its stamp differs from the matched profile/revision, `bin/launch` runs a one-time migration before starting PPSSPP:
+`runtime.sqfs` ships PPSSPP default profiles under `/usr/share/gizlet-ppsspp/profiles/` (`default.ini`, `rockchip,rk3326.ini`, `rockchip,px30.ini`). At launch, `bin/launch` reads the host Device Tree `compatible` list (`/sys/firmware/devicetree/base/compatible`, ordered most-specific board to SoC; `GIZLET_PPSSPP_COMPATIBLE` overrides it for testing), selects the first matching `<compatible>.ini` or falls back to `default.ini`, and applies its keys to `/save/PSP/SYSTEM/ppsspp.ini`.
+
+For RK3326 / PX30 (Cortex-A35 + Mali-G31 Panfrost), the profile seeds `AnisotropyLevel = 0`, `VerticalSync = False`, `BloomHack = 2`, `FrameSkip = 1` and `AutoFrameSkip = True` alongside `GraphicsBackend = 0 (OPENGL)` and `InternalResolution = 1`. `default.ini` sets only the backend and resolution.
+
+### One-time profile migration
+
+`bin/launch` records the applied profile and revision (`<profile>:<revision>`, from `[GizletProfile]` `Revision`) in `/save/PSP/SYSTEM/.gizlet-profile`. When a save has no stamp or its stamp differs from the matched profile/revision, `bin/launch` migrates `ppsspp.ini` once before starting PPSSPP:
 
 - Missing keys are seeded from the matched profile.
-- Existing keys that still hold PPSSPP 2.0's untouched upstream defaults (`AnisotropyLevel = 4`, `VerticalSync = True`, `BloomHack = 0`, and paired `FrameSkip = 0` with `AutoFrameSkip = False`) are upgraded to the matched profile's defaults.
-- Any key already customized by the user (including either half of the `FrameSkip` / `AutoFrameSkip` pair) is preserved untouched.
-- Once `.gizlet-profile` matches the current `<profile>:<revision>`, subsequent launches never re-migrate those keys, so reverting any setting inside PPSSPP always sticks.
+- Existing keys that still hold PPSSPP 2.0's untouched upstream defaults (`AnisotropyLevel = 4`, `VerticalSync = True`, `BloomHack = 0`, and paired `FrameSkip = 0` with `AutoFrameSkip = False`) are set to the profile's values.
+- Any key the user has customized (including either half of the `FrameSkip` / `AutoFrameSkip` pair) is left untouched.
+- Once `.gizlet-profile` matches the current `<profile>:<revision>`, later launches only seed missing keys, so a setting changed inside PPSSPP always sticks.
+
+## Build, test and package
+
+The build is Bazel only and runs the same on macOS (libkrun) and `ubuntu-24.04-arm` CI:
+
+```sh
+./scripts/dev.sh build    # bazel build of bin/launch, runtime.sqfs, PPSSPP, SDL3 and sources
+./scripts/dev.sh test     # bazel test //... and tests/package_test.py
+./scripts/dev.sh package  # build, then write dist/
+./scripts/dev.sh all      # test, build and package (the default)
+./scripts/ci.sh           # dev.sh all, plus the non-root UID 20001 check on ARM64 Linux CI
+```
+
+`package` writes `dist/io.gizlet.runtime-ppsspp-<version>-aarch64-unknown-linux-gnu-lite.gzl` and, under `dist/sources/`, `<id>-<version>-NOTICE.md` and `<id>-<version>-source.tar` (upstream PPSSPP, SDL3 and SDL3_ttf, Debian glibc source and the `bin/launch` static-glibc relink bundle).
