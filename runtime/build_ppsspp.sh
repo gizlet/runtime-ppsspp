@@ -77,6 +77,81 @@ cmake -S "$src" -B "$work/build" -G Ninja \
 
 cmake --build "$work/build" --target PPSSPPSDL PPSSPPHeadless
 
+# Unit-test patched SDL/SDLUtil.cpp KMSDRM Vulkan window-system detection, including
+# Vulkan windows where SDL3 omits KMSDRM-specific window properties.
+mkdir -p "$work/sdlutil-test/SDL3"
+cat <<'EOF' > "$work/sdlutil-test/SDL3/SDL.h"
+#pragma once
+#include <cstdint>
+#include <cstring>
+using Sint64 = int64_t;
+using SDL_PropertiesID = uint32_t;
+struct SDL_Window { int dummy; };
+#define SDL_PROP_WINDOW_X11_DISPLAY_POINTER "x11.display"
+#define SDL_PROP_WINDOW_X11_WINDOW_NUMBER "x11.window"
+#define SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER "wayland.display"
+#define SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER "wayland.surface"
+#define SDL_PROP_WINDOW_KMSDRM_DEVICE_INDEX_NUMBER "kmsdrm.devindex"
+#define SDL_PROP_WINDOW_KMSDRM_DRM_FD_NUMBER "kmsdrm.drmfd"
+inline int SDL_strcmp(const char *a, const char *b) { return std::strcmp(a, b); }
+SDL_PropertiesID SDL_GetWindowProperties(SDL_Window *w);
+void *SDL_GetPointerProperty(SDL_PropertiesID props, const char *name, void *def);
+Sint64 SDL_GetNumberProperty(SDL_PropertiesID props, const char *name, Sint64 def);
+const char *SDL_GetCurrentVideoDriver(void);
+EOF
+cat <<'EOF' > "$work/sdlutil-test/test_sdlutil.cpp"
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <SDL3/SDL.h>
+#include "Common/GPU/GraphicsContext.h"
+#include "SDL/SDLUtil.h"
+
+static const char *g_driver = nullptr;
+static Sint64 g_dev_idx = -1;
+static Sint64 g_drm_fd = -1;
+SDL_PropertiesID SDL_GetWindowProperties(SDL_Window *) { return 1; }
+void *SDL_GetPointerProperty(SDL_PropertiesID, const char *, void *def) { return def; }
+Sint64 SDL_GetNumberProperty(SDL_PropertiesID, const char *name, Sint64 def) {
+    if (std::strcmp(name, SDL_PROP_WINDOW_KMSDRM_DEVICE_INDEX_NUMBER) == 0 && g_dev_idx >= 0) return g_dev_idx;
+    if (std::strcmp(name, SDL_PROP_WINDOW_KMSDRM_DRM_FD_NUMBER) == 0 && g_drm_fd >= 0) return g_drm_fd;
+    return def;
+}
+const char *SDL_GetCurrentVideoDriver(void) { return g_driver; }
+
+int main() {
+    SDL_Window win{0};
+    WindowDesc desc{};
+    std::string err;
+
+    // Case 1: Vulkan window on kmsdrm with no KMSDRM window properties set.
+    g_driver = "kmsdrm"; g_dev_idx = -1; g_drm_fd = -1;
+    assert(DetermineVulkanWindowSystem(&win, &desc, &err));
+    assert(desc.winsys == WINDOWSYSTEM_DISPLAY);
+    assert((intptr_t)desc.data1 == -1);
+    assert((intptr_t)desc.data2 == -1);
+
+    // Case 2: KMSDRM window exposing explicit device index and DRM fd properties.
+    g_driver = "kmsdrm"; g_dev_idx = 1; g_drm_fd = 7;
+    desc = {};
+    assert(DetermineVulkanWindowSystem(&win, &desc, &err));
+    assert(desc.winsys == WINDOWSYSTEM_DISPLAY);
+    assert((intptr_t)desc.data1 == 1);
+    assert((intptr_t)desc.data2 == 7);
+
+    // Case 3: Non-kmsdrm driver with no X11/Wayland properties must still fail.
+    g_driver = "dummy"; g_dev_idx = -1; g_drm_fd = -1;
+    desc = {}; err.clear();
+    assert(!DetermineVulkanWindowSystem(&win, &desc, &err));
+    assert(!err.empty());
+    return 0;
+}
+EOF
+g++ -std=c++17 -DVK_USE_PLATFORM_DISPLAY_KHR -I"$work/sdlutil-test" -I"$src" -I"$work/build" \
+    "$src/SDL/SDLUtil.cpp" "$work/sdlutil-test/test_sdlutil.cpp" -o "$work/sdlutil-test/test_sdlutil"
+"$work/sdlutil-test/test_sdlutil"
+
 # Stage outputs
 cp "$work/build/PPSSPPSDL" "/out/$sdl_bin_out"
 cp "$work/build/PPSSPPHeadless" "/out/$headless_bin_out"

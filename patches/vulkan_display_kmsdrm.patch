@@ -616,13 +616,14 @@ diff --git a/SDL/SDLUtil.cpp b/SDL/SDLUtil.cpp
 index d363f07..1d794e7 100644
 --- a/SDL/SDLUtil.cpp
 +++ b/SDL/SDLUtil.cpp
-@@ -59,6 +59,15 @@ bool DetermineVulkanWindowSystem(SDL_Window *window, WindowDesc *desc, std::stri
+@@ -59,6 +59,16 @@ bool DetermineVulkanWindowSystem(SDL_Window *window, WindowDesc *desc, std::stri
  	}
  #endif
  #endif  // VK_USE_PLATFORM_METAL_EXT
 +#if defined(VK_USE_PLATFORM_DISPLAY_KHR)
 +	Sint64 kmsdrmDeviceIndex = SDL_GetNumberProperty(windowProps, SDL_PROP_WINDOW_KMSDRM_DEVICE_INDEX_NUMBER, -1);
-+	if (kmsdrmDeviceIndex >= 0) {
++	const char *videoDriver = SDL_GetCurrentVideoDriver();
++	if (kmsdrmDeviceIndex >= 0 || (videoDriver && SDL_strcmp(videoDriver, "kmsdrm") == 0)) {
 +		desc->winsys = WINDOWSYSTEM_DISPLAY;
 +		desc->data1 = (void *)(intptr_t)kmsdrmDeviceIndex;
 +		desc->data2 = (void *)(intptr_t)SDL_GetNumberProperty(windowProps, SDL_PROP_WINDOW_KMSDRM_DRM_FD_NUMBER, -1);
