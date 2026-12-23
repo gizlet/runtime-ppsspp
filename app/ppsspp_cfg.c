@@ -1383,6 +1383,9 @@ static int is_upstream_default_migratable(const char *section, const char *key,
     if (strcmp(key, "BloomHack") == 0) {
         return strcmp(cur_val, "0") == 0;
     }
+    if (strcmp(key, "DepthRasterMode") == 0) {
+        return strcmp(cur_val, "0") == 0;
+    }
     if (strcmp(key, "FrameSkip") == 0) {
         return frameskip_pair_untouched && strcmp(cur_val, "0") == 0;
     }

@@ -1,0 +1,49 @@
+# Upstream PPSSPP PR #23379 (commit db369113): stop interpolating UVs and colors at centroid in Vulkan
+# Avoids severe fragment-shader slowdowns on mobile/Mali GPUs without MSAA.
+diff --git a/GPU/Common/FragmentShaderGenerator.cpp b/GPU/Common/FragmentShaderGenerator.cpp
+index 996cfb901a1c..a3680d3ff143 100644
+--- a/GPU/Common/FragmentShaderGenerator.cpp
++++ b/GPU/Common/FragmentShaderGenerator.cpp
+@@ -242,16 +242,14 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
+ 		}
+ 
+ 		// Note: the precision qualifiers must match the vertex shader!
+-		// Centroid, matching the vertex shader.
+-		const char *colorQualifier = *shading ? shading : "centroid";
+ 		const char *colorPrecision = screenLinear ? "highp" : "lowp";
+-		WRITE(p, "layout (location = 1) %s in %s vec4 v_color0;\n", colorQualifier, colorPrecision);
++		WRITE(p, "layout (location = 1) %s in %s vec4 v_color0;\n", shading, colorPrecision);
+ 		if (lmode) {
+-			WRITE(p, "layout (location = 2) %s in %s vec3 v_color1;\n", colorQualifier, colorPrecision);
++			WRITE(p, "layout (location = 2) %s in %s vec3 v_color1;\n", shading, colorPrecision);
+ 		}
+ 		WRITE(p, "layout (location = 3) in highp %s v_fogdepth;\n", screenLinear ? "vec2" : "float");
+ 		if (doTexture) {
+-			WRITE(p, "layout (location = 0) centroid in highp vec3 v_texcoord;\n");
++			WRITE(p, "layout (location = 0) in highp vec3 v_texcoord;\n");
+ 		}
+ 		if (fsMinmaxDiscard || fsDepthClamp) {
+ 			WRITE(p, "layout (location = 4) in highp vec2 v_zw;\n");
+diff --git a/GPU/Common/VertexShaderGenerator.cpp b/GPU/Common/VertexShaderGenerator.cpp
+index 972beddafca8..0159bc8e1281 100644
+--- a/GPU/Common/VertexShaderGenerator.cpp
++++ b/GPU/Common/VertexShaderGenerator.cpp
+@@ -225,15 +225,12 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
+ 			WRITE(p, "layout (location = %d) in vec4 cpulit1;\n", (int)PspAttributeLocation::CPU_LIT1);
+ 		}
+ 
+-		// Centroid keeps them inside the primitive on pixels it only partly covers with MSAA, so that
+-		// textures aren't sampled from outside the UV range. Without MSAA, it's the same as center.
+-		const char *colorQualifier = *shading ? shading : "centroid ";
+-		WRITE(p, "layout (location = 1) %sout %s vec4 v_color0;\n", colorQualifier, colorPrecision);
++		WRITE(p, "layout (location = 1) %sout %s vec4 v_color0;\n", shading, colorPrecision);
+ 		if (lmode) {
+-			WRITE(p, "layout (location = 2) %sout %s vec3 v_color1;\n", colorQualifier, colorPrecision);
++			WRITE(p, "layout (location = 2) %sout %s vec3 v_color1;\n", shading, colorPrecision);
+ 		}
+ 
+-		WRITE(p, "layout (location = 0) centroid out highp vec3 v_texcoord;\n");
++		WRITE(p, "layout (location = 0) out highp vec3 v_texcoord;\n");
+ 
+ 		WRITE(p, "layout (location = 3) out highp %s v_fogdepth;\n", fogType);
+ 

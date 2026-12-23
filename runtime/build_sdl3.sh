@@ -1,9 +1,9 @@
 #!/bin/sh
 # Builds slim SDL3 (shared libSDL3.so.0) and SDL3_ttf (static libSDL3_ttf.a)
 # inside the pinned Debian forky sysroot.
-# Video: KMSDRM + OpenGL/GLES + offscreen/dummy. Audio: ALSA + dummy.
+# Video: KMSDRM + OpenGL/GLES + Vulkan (dlopen) + offscreen/dummy. Audio: ALSA + dummy.
 # Input: evdev/udev + HIDAPI joystick (no libusb).
-# Disabled: X11, Wayland, PulseAudio, JACK, PipeWire, OSS, Sndio, Vulkan, D-Bus, tests.
+# Disabled: X11, Wayland, PulseAudio, JACK, PipeWire, OSS, Sndio, D-Bus, tests.
 set -eu
 
 out_tar=$1
@@ -41,7 +41,7 @@ cmake -S "$sdl3_src" -B "$work/sdl3-build" -G Ninja \
     -DSDL_X11=OFF \
     -DSDL_WAYLAND=OFF \
     -DSDL_UNIX_CONSOLE_BUILD=ON \
-    -DSDL_VULKAN=OFF \
+    -DSDL_VULKAN=ON \
     -DSDL_RENDER_VULKAN=OFF \
     -DSDL_GPU=OFF \
     -DSDL_RENDER_GPU=OFF \

@@ -1,0 +1,220 @@
+# Upstream PPSSPP PR #23399 (commit 48bab982): share one self-texturing copy across downscale strips
+# Avoids per-strip full framebuffer copies on Mali OpenGL ES and Vulkan (e.g. MotorStorm).
+diff --git a/Core/Compatibility.cpp b/Core/Compatibility.cpp
+index 73b894f6966d..fab448a091e3 100644
+--- a/Core/Compatibility.cpp
++++ b/Core/Compatibility.cpp
+@@ -170,6 +170,9 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
+ 	CheckSetting(iniFile, gameID, "DisableRangeCulling", &flags_.DisableRangeCulling);
+ 	CheckSetting(iniFile, gameID, "BlockTransferReadbackSmall", &flags_.BlockTransferReadbackSmall);
+ 	CheckSetting(iniFile, gameID, "SelfTextureCopyTracksDraws", &flags_.SelfTextureCopyTracksDraws);
++	CheckSetting(iniFile, gameID, "SelfTextureShareCopy", &flags_.SelfTextureShareCopy);
++	// It can't tell where the copy is still good without this.
++	flags_.SelfTextureCopyTracksDraws |= flags_.SelfTextureShareCopy;
+ 	CheckSetting(iniFile, gameID, "TolerantDepthEqual", &flags_.TolerantDepthEqual);
+ 	CheckSetting(iniFile, gameID, "SnapVertexXY", &flags_.SnapVertexXY);
+ 	CheckSetting(iniFile, gameID, "TruncateBilinear", &flags_.TruncateBilinear);
+diff --git a/Core/Compatibility.h b/Core/Compatibility.h
+index 9661e87be387..bcdebf287725 100644
+--- a/Core/Compatibility.h
++++ b/Core/Compatibility.h
+@@ -136,6 +136,7 @@ struct CompatFlags {
+ 	bool DisableRangeCulling;
+ 	bool BlockTransferReadbackSmall;
+ 	bool SelfTextureCopyTracksDraws;
++	bool SelfTextureShareCopy;
+ 	bool TolerantDepthEqual;
+ 	bool SnapVertexXY;
+ 	bool TruncateBilinear;
+diff --git a/GPU/Common/DrawEngineCommon.h b/GPU/Common/DrawEngineCommon.h
+index 0989bbfca153..eb9c7326f258 100644
+--- a/GPU/Common/DrawEngineCommon.h
++++ b/GPU/Common/DrawEngineCommon.h
+@@ -297,6 +297,7 @@ class DrawEngineCommon {
+ 		gstate_c.vertBounds.minV = 512;
+ 		gstate_c.vertBounds.maxU = 0;
+ 		gstate_c.vertBounds.maxV = 0;
++		gstate_c.drawnSinceSelfTextureCopy.Add(gstate_c.queuedSelfTextureDraws);
+ 		gstate_c.queuedSelfTextureDraws.Clear();
+ 	}
+ 
+diff --git a/GPU/Common/FramebufferManagerCommon.cpp b/GPU/Common/FramebufferManagerCommon.cpp
+index 98631532b230..1aa46c3cc3a3 100644
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -1448,6 +1448,9 @@ void FramebufferManagerCommon::DrawPixels(VirtualFramebuffer *vfb, int dstX, int
+ 	if (vfb && channel == RASTER_COLOR) {
+ 		vfb->convertedFromSeq = -1;
+ 	}
++	if (vfb && vfb == currentRenderVfb_ && channel == RASTER_COLOR) {
++		currentFramebufferCopy_ = nullptr;
++	}
+ 	float u0 = 0.0f, u1 = 1.0f;
+ 	float v0 = 0.0f, v1 = 1.0f;
+ 
+@@ -1540,6 +1543,14 @@ static bool SelfTextureReadRect(const VirtualFramebuffer *src, int flags, int *x
+ 	return true;
+ }
+ 
++void FramebufferManagerCommon::NotifyTexFlush() {
++	if (PSP_CoreParameter().compat.flags().SelfTextureShareCopy) {
++		selfTextureCopyFlushed_ = true;
++	} else {
++		currentFramebufferCopy_ = nullptr;
++	}
++}
++
+ bool FramebufferManagerCommon::BindFramebufferAsColorTexture(int stage, VirtualFramebuffer *framebuffer, int flags, int layer) {
+ 	if (!framebuffer->fbo || !useBufferedRendering_) {
+ 		draw_->BindTexture(stage, nullptr);
+@@ -1562,14 +1573,20 @@ bool FramebufferManagerCommon::BindFramebufferAsColorTexture(int stage, VirtualF
+ 			// Origins halves its light into one part of the buffer and right away scales that back up over another,
+ 			// without a TEXFLUSH in between. Only when the draw's UVs say where it reads: without them (Dante's
+ 			// Inferno's bloom, #17030) it would copy for every draw again.
++			// SelfTextureShareCopy also lets the copy outlive a TEXFLUSH. MotorStorm: Arctic Edge scales its frame down
++			// in place in 30 strips with a TEXFLUSH between each, none of which reads what the ones before it drew.
+ 			bool reuse = true;
+ 			if (PSP_CoreParameter().compat.flags().SelfTextureCopyTracksDraws) {
+ 				int x, y, w, h;
+ 				const bool knownRead = SelfTextureReadRect(framebuffer, flags, &x, &y, &w, &h);
+ 				const DrawnBounds readRect{ x, y, x + w, y + h };
+-				reuse = !knownRead || !readRect.Intersects(drawnSinceSelfTextureCopy_);
++				reuse = knownRead ? !readRect.Intersects(gstate_c.drawnSinceSelfTextureCopy) : !selfTextureCopyFlushed_;
+ 			}
+ 			if (reuse) {
++				if (PSP_CoreParameter().compat.flags().SelfTextureShareCopy) {
++					// The next draw may read somewhere else.
++					gstate_c.Dirty(DIRTY_TEXTURE_PARAMS);
++				}
+ 				draw_->BindFramebufferAsTexture(currentFramebufferCopy_, stage, Draw::Aspect::COLOR_BIT, layer);
+ 				return true;
+ 			}
+@@ -1609,8 +1626,9 @@ bool FramebufferManagerCommon::BindFramebufferAsColorTexture(int stage, VirtualF
+ 			// TODO: Improve on this.
+ 			if (!partial && (flags & BINDFBCOLOR_UNCACHED) == 0) {
+ 				currentFramebufferCopy_ = renderCopy;
+-				// The draws being flushed go on after the copy.
+-				drawnSinceSelfTextureCopy_ = gstate_c.queuedSelfTextureDraws;
++				selfTextureCopyFlushed_ = false;
++				// The draws being flushed are added after they're drawn.
++				gstate_c.drawnSinceSelfTextureCopy.Clear();
+ 			}
+ 			if (!partial && maskRead) {
+ 				maskCopy_ = renderCopy;
+@@ -1642,6 +1660,12 @@ bool FramebufferManagerCommon::BindFramebufferAsColorTexture(int stage, VirtualF
+ void FramebufferManagerCommon::CopyFramebufferForColorTexture(VirtualFramebuffer *dst, VirtualFramebuffer *src, int flags, int layer, bool *partial) {
+ 	int x, y, w, h;
+ 	*partial = false;
++	if ((flags & BINDFBCOLOR_UNCACHED) == 0 && PSP_CoreParameter().compat.flags().SelfTextureShareCopy) {
++		// Later draws can use the copy too, if it has all of the buffer.
++		flags &= ~(BINDFBCOLOR_MAY_COPY_WITH_UV & ~BINDFBCOLOR_MAY_COPY);
++		// They still have to check that it's good where they read.
++		gstate_c.Dirty(DIRTY_TEXTURE_PARAMS);
++	}
+ 	if (SelfTextureReadRect(src, flags, &x, &y, &w, &h)) {
+ 		// We'll have to reapply these next time since we cropped to UV.
+ 		gstate_c.Dirty(DIRTY_TEXTURE_PARAMS);
+@@ -4135,6 +4159,9 @@ void FramebufferManagerCommon::BlitFramebuffer(VirtualFramebuffer *dst, int dstX
+ 	if (channel == RASTER_COLOR) {
+ 		dst->convertedFromSeq = -1;
+ 	}
++	if (dst == currentRenderVfb_ && channel == RASTER_COLOR) {
++		currentFramebufferCopy_ = nullptr;
++	}
+ 
+ 	// Perform a little bit of clipping first.
+ 	// Block transfer coords are unsigned so I don't think we need to clip on the left side.. Although there are
+diff --git a/GPU/Common/FramebufferManagerCommon.h b/GPU/Common/FramebufferManagerCommon.h
+index de1b9f251aa7..c132ead86717 100644
+--- a/GPU/Common/FramebufferManagerCommon.h
++++ b/GPU/Common/FramebufferManagerCommon.h
+@@ -569,17 +569,12 @@ class FramebufferManagerCommon {
+ 	void DiscardDepthCopy() {
+ 		depthCopy_ = nullptr;
+ 	}
+-	// The target hasn't changed, but texturing from it should see the latest drawing.
+-	void DiscardSelfTextureCopy() {
+-		currentFramebufferCopy_ = nullptr;
+-	}
++	// The target hasn't changed, but texturing from it should see the latest drawing. With SelfTextureShareCopy,
++	// we know where that is, so the copy can still be used for the rest.
++	void NotifyTexFlush();
+ 	bool HasSelfTextureCopy() const {
+ 		return currentFramebufferCopy_ != nullptr;
+ 	}
+-	// A draw into the current render target after the self-texturing copy was taken.
+-	void NoteDrawAfterSelfTextureCopy(const DrawnBounds &bounds) {
+-		drawnSinceSelfTextureCopy_.Add(bounds);
+-	}
+ 	// Call before a draw to the current render target.
+ 	void CheckMaskCopy(const VirtualFramebuffer *vfb) {
+ 		if (maskCopy_) {
+@@ -723,8 +718,8 @@ class FramebufferManagerCommon {
+ 	std::vector<DecimatedFramebuffer> recentlyDecimated_;
+ 
+ 	Draw::Framebuffer *currentFramebufferCopy_ = nullptr;
+-	// What's been drawn over the render target since currentFramebufferCopy_ was taken, in its pixels.
+-	DrawnBounds drawnSinceSelfTextureCopy_{};
++	// There's been a TEXFLUSH since currentFramebufferCopy_ was taken. See NotifyTexFlush.
++	bool selfTextureCopyFlushed_ = false;
+ 	// A draw with a write mask only reads the bits the mask keeps, and doesn't change them. So while the same
+ 	// mask draws on, without blending or a logic op, one copy serves every draw: DBZ Tenkaichi Tag Team draws
+ 	// its shadows one bit at a time, which took a copy per flush.
+diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
+index d5541149dbef..e99c12f7af2d 100644
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -1578,9 +1578,6 @@ void GPUCommonHW::NoteSelfTextureDraw(const VirtualFramebuffer *vfb, DrawnBounds
+ 	bounds.y1 += gstate_c.curRTOffsetY;
+ 	bounds.y2 += gstate_c.curRTOffsetY;
+ 	gstate_c.queuedSelfTextureDraws.Add(bounds);
+-	if (hasCopy) {
+-		framebufferManager_->NoteDrawAfterSelfTextureCopy(bounds);
+-	}
+ }
+ 
+ // Only called with Bugs::EQUAL_DEPTH_TEST_BROKEN. Changes to the depth state flush first, so this is the first draw with it.
+@@ -1610,7 +1607,7 @@ void GPUCommonHW::Execute_TexFlush(u32 op, u32 diff) {
+ 	// Games call this when they need the effect of drawing to be visible to texturing.
+ 	// And for a bunch of other reasons, but either way, this is what we need to do.
+ 	// It's possible we could also use this as a hint for the texture cache somehow.
+-	framebufferManager_->DiscardSelfTextureCopy();
++	framebufferManager_->NotifyTexFlush();
+ }
+ 
+ void GPUCommonHW::FlushPendingDrawing() {
+diff --git a/GPU/GPUState.h b/GPU/GPUState.h
+index 872f361c10b0..1b509c4fe66d 100644
+--- a/GPU/GPUState.h
++++ b/GPU/GPUState.h
+@@ -663,6 +663,8 @@ struct GPUStateCache {
+ 	// Where the self-texturing draws since the last flush write, in the render target's pixels, x2/y2 exclusive.
+ 	// Empty when x1 >= x2.
+ 	DrawnBounds queuedSelfTextureDraws;
++	// What's been drawn over the render target since the self-texturing copy was taken, not counting queued draws.
++	DrawnBounds drawnSinceSelfTextureCopy;
+ 	// TolerantDepthEqual: the current draw's EQUAL depth test is done as GEQUAL, with its Z raised by
+ 	// tolerantDepthEqualOffset (in the viewport Z offset uniform). See DepthTestFunctionForDraw.
+ 	bool tolerantDepthEqual;
+diff --git a/assets/compat.ini b/assets/compat.ini
+index e31dd0cd64e6..9d01151e57fb 100644
+--- a/assets/compat.ini
++++ b/assets/compat.ini
+@@ -2410,6 +2410,17 @@ ULKS46161 = true
+ ULJM05281 = true
+ NPJH50051 = true
+ 
++[SelfTextureShareCopy]
++# For games that texture from their render target in many small draws. Instead of a copy of just the part it reads for
++# each, take one of the whole target, and use it until a draw reads where another drew since, also after a TEXFLUSH.
++# MotorStorm: Arctic Edge scales its frame down in place in 30 strips, with a TEXFLUSH between each.
++UCES01250 = true
++UCAS40266 = true
++UCUS98743 = true
++UCKS45124 = true
++UCJS10104 = true
++NPJG00047 = true
++
+ [SnapVertexXY]
+ # Puts transformed vertices on the GE's 1/16 pixel grid, so that a redraw of the same geometry with a slightly
+ # different matrix (rounding) covers exactly the same pixels with the same depth, and an EQUAL depth test passes.

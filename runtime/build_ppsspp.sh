@@ -32,18 +32,27 @@ fi
 export PKG_CONFIG_PATH="$sdl_stage/usr/lib/aarch64-linux-gnu/pkgconfig"
 
 #PPSSPP uses OpenGL ES 2/3 through SDL3's KMSDRM context (USING_EGL=OFF so
-#SDLGLGraphicsContext lets SDL3 create the native KMSDRM/GBM/EGL surface).
+#SDLGLGraphicsContext lets SDL3 create the native KMSDRM/GBM/EGL surface) and
+#Vulkan direct-to-display via VK_KHR_display / VK_EXT_acquire_drm_display.
+GCC_AR=$(command -v gcc-ar)
+GCC_RANLIB=$(command -v gcc-ranlib)
+GCC_NM=$(command -v gcc-nm)
+OPT_FLAGS="-march=armv8-a -mtune=cortex-a35 -O3 -flto=auto -fno-semantic-interposition -fomit-frame-pointer -ffunction-sections -fdata-sections"
+
 cmake -S "$src" -B "$work/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_AR="$GCC_AR" \
+    -DCMAKE_RANLIB="$GCC_RANLIB" \
+    -DCMAKE_NM="$GCC_NM" \
     -DCMAKE_PREFIX_PATH="$sdl_stage/usr" \
     -DCMAKE_INCLUDE_PATH="$sdl_stage/usr/include" \
     -DCMAKE_LIBRARY_PATH="$sdl_stage/usr/lib/aarch64-linux-gnu" \
     -DCMAKE_DISABLE_FIND_PACKAGE_X11=TRUE \
     -DCMAKE_DISABLE_FIND_PACKAGE_Wayland=TRUE \
     -DCMAKE_DISABLE_FIND_PACKAGE_Fontconfig=TRUE \
-    -DCMAKE_C_FLAGS="-march=armv8-a -mtune=cortex-a35 -O3" \
-    -DCMAKE_CXX_FLAGS="-march=armv8-a -mtune=cortex-a35 -O3" \
-    -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,$sdl_stage/usr/lib/aarch64-linux-gnu" \
+    -DCMAKE_C_FLAGS="$OPT_FLAGS" \
+    -DCMAKE_CXX_FLAGS="$OPT_FLAGS" \
+    -DCMAKE_EXE_LINKER_FLAGS="-flto=auto -Wl,-O1,--gc-sections,-rpath-link,$sdl_stage/usr/lib/aarch64-linux-gnu" \
     -DCMAKE_INSTALL_RPATH='$ORIGIN/lib' \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
     -DOPENGL_LIBRARIES="-Wl,--push-state,--no-as-needed,-lGLESv2,-lEGL,--pop-state" \
@@ -52,7 +61,7 @@ cmake -S "$src" -B "$work/build" -G Ninja \
     -DPPSSPP_NO_X11=ON \
     -DUSING_X11_VULKAN=OFF \
     -DUSE_WAYLAND_WSI=OFF \
-    -DUSE_VULKAN_DISPLAY_KHR=OFF \
+    -DUSE_VULKAN_DISPLAY_KHR=ON \
     -DHEADLESS=ON \
     -DUSE_FFMPEG=ON \
     -DUSE_SYSTEM_FFMPEG=OFF \

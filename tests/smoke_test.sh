@@ -18,6 +18,7 @@ forbidden=$(find "$RT" \( \
     -name 'libdl.so*' -o -name 'librt.so*' -o -name 'ld-linux-aarch64*' -o \
     -name 'libstdc++*' -o -name 'libgcc_s*' -o \
     -name 'libEGL*.so*' -o -name 'libGLES*.so*' -o -name 'libGL*.so*' -o \
+    -name 'libvulkan*.so*' -o \
     -name 'libgbm*.so*' -o -name 'libdrm*.so*' -o -path '*/lib/dri/*' -o -path '*/lib/*/dri/*' -o \
     -name 'libasound*.so*' -o -name 'libSDL2*.so*' -o -name 'libudev*.so*' -o \
     -name 'libz.so*' -o -name 'libzstd*.so*' \
@@ -249,6 +250,7 @@ for kv in \
     'AnisotropyLevel = 0' \
     'VerticalSync = False' \
     'BloomHack = 2' \
+    'DepthRasterMode = 1' \
     'FrameSkip = 1' \
     'AutoFrameSkip = True'
 do
@@ -262,7 +264,7 @@ if grep -q '\[GizletProfile\]' "$RK_SAVE/PSP/SYSTEM/ppsspp.ini"; then
     echo "FAIL: [GizletProfile] metadata leaked into ppsspp.ini" >&2
     exit 1
 fi
-[ "$(cat "$RK_SAVE/PSP/SYSTEM/.gizlet-profile")" = "rockchip,rk3326.ini:1" ] || {
+[ "$(cat "$RK_SAVE/PSP/SYSTEM/.gizlet-profile")" = "rockchip,rk3326.ini:2" ] || {
     echo "FAIL: unexpected .gizlet-profile stamp: $(cat "$RK_SAVE/PSP/SYSTEM/.gizlet-profile" 2>/dev/null || true)" >&2
     exit 1
 }
@@ -298,6 +300,7 @@ InternalResolution = 2
 AnisotropyLevel = 4
 VerticalSync = True
 BloomHack = 0
+DepthRasterMode = 0
 FrameSkip = 0
 AutoFrameSkip = False
 EOF
@@ -316,6 +319,7 @@ for kv in \
     'AnisotropyLevel = 0' \
     'VerticalSync = False' \
     'BloomHack = 2' \
+    'DepthRasterMode = 1' \
     'FrameSkip = 1' \
     'AutoFrameSkip = True'
 do
@@ -325,7 +329,7 @@ do
         exit 1
     }
 done
-[ "$(cat "$MIG_SAVE/PSP/SYSTEM/.gizlet-profile")" = "rockchip,rk3326.ini:1" ] || {
+[ "$(cat "$MIG_SAVE/PSP/SYSTEM/.gizlet-profile")" = "rockchip,rk3326.ini:2" ] || {
     echo "FAIL: migrated save missing expected .gizlet-profile stamp" >&2
     exit 1
 }
@@ -585,7 +589,8 @@ for expected_env in \
     'ENV PIPEWIRE_RUNTIME_DIR=/run/pipewire' \
     'ENV PIPEWIRE_CONFIG_DIR=/data/device/runtime/1/share/pipewire' \
     'ENV PIPEWIRE_MODULE_DIR=/data/device/runtime/1/lib/pipewire-0.3' \
-    'ENV SPA_PLUGIN_DIR=/data/device/runtime/1/lib/spa-0.2'
+    'ENV SPA_PLUGIN_DIR=/data/device/runtime/1/lib/spa-0.2' \
+    'ENV VK_DRIVER_FILES=/data/device/runtime/1/share/vulkan/icd.d/panfrost_icd.json:/data/device/runtime/1/share/vulkan/icd.d/powervr_mesa_icd.json:/data/device/runtime/1/share/vulkan/icd.d/lvp_icd.json'
 do
     printf '%s\n' "$pw_env_out" | grep -Fxq "$expected_env" || {
         echo "FAIL: missing '$expected_env' in child_env:" >&2
@@ -637,6 +642,20 @@ PY
     fi
 fi
 echo "PASS: PipeWire env vars, optional /run/pipewire ro bind mount, and socket group forwarding"
+
+vk_override_out=$(PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    VK_DRIVER_FILES=/custom/icd.json \
+    GIZLET_PPSSPP_DRY_RUN=env \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$PW_ENV_SAVE")
+printf '%s\n' "$vk_override_out" | grep -Fxq 'ENV VK_DRIVER_FILES=/custom/icd.json' || {
+    echo "FAIL: VK_DRIVER_FILES override not preserved in child_env:" >&2
+    printf '%s\n' "$vk_override_out" >&2
+    exit 1
+}
+echo "PASS: VK_DRIVER_FILES default and caller override"
 
 # Also verify path-traversal rejection and missing arg errors.
 if "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=../etc/passwd --save="$FAKE_SAVE" 2>/dev/null; then

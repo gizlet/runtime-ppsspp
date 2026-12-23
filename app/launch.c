@@ -985,6 +985,7 @@ int main(int argc, char **argv) {
     const char *sdl_vdrv = getenv("SDL_VIDEO_DRIVER");
     const char *sdl_adrv = getenv("SDL_AUDIO_DRIVER");
     const char *sdl_gc = getenv("SDL_GAMECONTROLLERCONFIG");
+    const char *vk_drivers = getenv("VK_DRIVER_FILES");
     const char *dry_run_env = getenv("GIZLET_PPSSPP_DRY_RUN");
 
     gid_t dev_groups[32];
@@ -1338,10 +1339,17 @@ int main(int argc, char **argv) {
     char *env_vdrv = NULL;
     char *env_adrv = NULL;
     char *env_gc = NULL;
+    char *env_vk = NULL;
     if (asprintf(&env_vdrv, "SDL_VIDEO_DRIVER=%s", (sdl_vdrv && sdl_vdrv[0]) ? sdl_vdrv : "kmsdrm") < 0) _exit(1);
     if (asprintf(&env_adrv, "SDL_AUDIO_DRIVER=%s", (sdl_adrv && sdl_adrv[0]) ? sdl_adrv : "alsa") < 0) _exit(1);
+    if (asprintf(&env_vk, "VK_DRIVER_FILES=%s",
+                 (vk_drivers && vk_drivers[0])
+                     ? vk_drivers
+                     : "/data/device/runtime/1/share/vulkan/icd.d/panfrost_icd.json:"
+                       "/data/device/runtime/1/share/vulkan/icd.d/powervr_mesa_icd.json:"
+                       "/data/device/runtime/1/share/vulkan/icd.d/lvp_icd.json") < 0) _exit(1);
 
-    char *child_env[40];
+    char *child_env[42];
     int ei = 0;
     child_env[ei++] = "PATH=/usr/lib/ppsspp:/usr/bin:/bin";
     child_env[ei++] = "HOME=/save";
@@ -1360,6 +1368,7 @@ int main(int argc, char **argv) {
     child_env[ei++] = "LIBGL_DRIVERS_PATH=/data/device/runtime/1/lib/dri";
     child_env[ei++] = "GBM_BACKENDS_PATH=/data/device/runtime/1/lib/gbm";
     child_env[ei++] = "__EGL_VENDOR_LIBRARY_DIRS=/data/device/runtime/1/share/glvnd/egl_vendor.d";
+    child_env[ei++] = env_vk;
     child_env[ei++] = "GIZLET_FONT_DIR=/data/device/runtime/1/share/fonts";
     child_env[ei++] = "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt";
     if (sdl_gc && sdl_gc[0]) {

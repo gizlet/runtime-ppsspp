@@ -270,7 +270,7 @@ int main(void) {
     snprintf(pfile, sizeof(pfile), "%s/rockchip,rk3326.ini", prof_dir);
     pf = fopen(pfile, "wb");
     assert(pf != NULL);
-    fputs("[GizletProfile]\nRevision = 1\n\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\nBloomHack = 2\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
+    fputs("[GizletProfile]\nRevision = 1\n\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\nBloomHack = 2\nDepthRasterMode = 1\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
     assert(fclose(pf) == 0);
 
     snprintf(pfile, sizeof(pfile), "%s/gameconsole,r36s-v20.ini", prof_dir);
@@ -320,6 +320,7 @@ int main(void) {
     assert_contains(rk_ini, "AnisotropyLevel = 0\n");
     assert_contains(rk_ini, "VerticalSync = False\n");
     assert_contains(rk_ini, "BloomHack = 2\n");
+    assert_contains(rk_ini, "DepthRasterMode = 1\n");
     assert_contains(rk_ini, "FrameSkip = 1\n");
     assert_contains(rk_ini, "AutoFrameSkip = True\n");
     assert_contains(rk_ini, "FullScreen = True\n");
@@ -380,7 +381,7 @@ int main(void) {
     assert(mf != NULL);
     fputs("\xEF\xBB\xBF[General]\nLanguage = zh_CN\n\n[CPU]\nCPUSpeed = 222\n\n[Graphics]\n"
           "GraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 4\n"
-          "VerticalSync = True\nBloomHack = 0\nFrameSkip = 0\nAutoFrameSkip = False\n", mf);
+          "VerticalSync = True\nBloomHack = 0\nDepthRasterMode = 0\nFrameSkip = 0\nAutoFrameSkip = False\n", mf);
     assert(fclose(mf) == 0);
 
     assert(ppsspp_apply_save_config_with_profiles(save_v204, "/game/", "zh_CN", sh_default,
@@ -392,6 +393,7 @@ int main(void) {
     assert_contains(v204_ini, "AnisotropyLevel = 0\n");
     assert_contains(v204_ini, "VerticalSync = False\n");
     assert_contains(v204_ini, "BloomHack = 2\n");
+    assert_contains(v204_ini, "DepthRasterMode = 1\n");
     assert_contains(v204_ini, "FrameSkip = 1\n");
     assert_contains(v204_ini, "AutoFrameSkip = True\n");
     assert_contains(v204_ini, "CPUSpeed = 222\n");
@@ -402,10 +404,11 @@ int main(void) {
     assert(strcmp(v204_stamp, "rockchip,rk3326.ini:1\n") == 0);
     free(v204_stamp);
 
-    /* 10b. Idempotency: user reverts all 5 settings back to upstream defaults -> relaunch MUST NOT re-migrate. */
+    /* 10b. Idempotency: user reverts all migrated settings back to upstream defaults -> relaunch MUST NOT re-migrate. */
     assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "AnisotropyLevel", "4", 0) == 0);
     assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "VerticalSync", "True", 0) == 0);
     assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "BloomHack", "0", 0) == 0);
+    assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "DepthRasterMode", "0", 0) == 0);
     assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "FrameSkip", "0", 0) == 0);
     assert(ppsspp_set_ini_key(v204_ini_path, "Graphics", "AutoFrameSkip", "False", 0) == 0);
     assert(ppsspp_apply_save_config_with_profiles(save_v204, "/game/", "zh_CN", sh_default,
@@ -415,6 +418,7 @@ int main(void) {
     assert_contains(v204_ini, "AnisotropyLevel = 4\n");
     assert_contains(v204_ini, "VerticalSync = True\n");
     assert_contains(v204_ini, "BloomHack = 0\n");
+    assert_contains(v204_ini, "DepthRasterMode = 0\n");
     assert_contains(v204_ini, "FrameSkip = 0\n");
     assert_contains(v204_ini, "AutoFrameSkip = False\n");
     free(v204_ini);
@@ -434,7 +438,7 @@ int main(void) {
     mf = fopen(part_ini_path, "wb");
     assert(mf != NULL);
     fputs("[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 2\n"
-          "AnisotropyLevel = 4\nVerticalSync = True\nBloomHack = 3\n"
+          "AnisotropyLevel = 4\nVerticalSync = True\nBloomHack = 3\nDepthRasterMode = 2\n"
           "FrameSkip = 2\nAutoFrameSkip = False\n", mf);
     assert(fclose(mf) == 0);
 
@@ -446,6 +450,7 @@ int main(void) {
     assert_contains(part_ini, "AnisotropyLevel = 0\n");
     assert_contains(part_ini, "VerticalSync = False\n");
     assert_contains(part_ini, "BloomHack = 3\n");
+    assert_contains(part_ini, "DepthRasterMode = 2\n");
     assert_contains(part_ini, "FrameSkip = 2\n");
     assert_contains(part_ini, "AutoFrameSkip = False\n");
     free(part_ini);
@@ -480,7 +485,7 @@ int main(void) {
     snprintf(pfile, sizeof(pfile), "%s/rockchip,rk3326.ini", prof_dir);
     pf = fopen(pfile, "wb");
     assert(pf != NULL);
-    fputs("[GizletProfile]\nRevision = 2\n\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\nBloomHack = 2\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
+    fputs("[GizletProfile]\nRevision = 2\n\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\nBloomHack = 2\nDepthRasterMode = 1\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
     assert(fclose(pf) == 0);
 
     assert(ppsspp_apply_save_config_with_profiles(save_v204, "/game/", "zh_CN", sh_default,
@@ -490,6 +495,7 @@ int main(void) {
     assert_contains(v204_ini, "AnisotropyLevel = 0\n");
     assert_contains(v204_ini, "VerticalSync = False\n");
     assert_contains(v204_ini, "BloomHack = 2\n");
+    assert_contains(v204_ini, "DepthRasterMode = 1\n");
     assert_contains(v204_ini, "FrameSkip = 1\n");
     assert_contains(v204_ini, "AutoFrameSkip = True\n");
     free(v204_ini);
