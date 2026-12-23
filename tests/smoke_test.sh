@@ -346,6 +346,50 @@ grep -Fxq 'VerticalSync = True' "$MIG_SAVE/PSP/SYSTEM/ppsspp.ini" || {
     echo "FAIL: post-migration user revert of VerticalSync was overwritten" >&2
     exit 1
 }
+
+# Verify Revision 1 -> 2 upgrade preserves rev-1 user choices (even when reverted to upstream defaults)
+# while migrating only the newly introduced rev-2 DepthRasterMode default.
+REV1_SAVE=/tmp/fake-save-rev1-upgrade
+rm -rf "$REV1_SAVE"
+mkdir -p "$REV1_SAVE/PSP/SYSTEM"
+printf 'rockchip,rk3326.ini:1\n' > "$REV1_SAVE/PSP/SYSTEM/.gizlet-profile"
+cat <<'EOF' > "$REV1_SAVE/PSP/SYSTEM/ppsspp.ini"
+[Graphics]
+GraphicsBackend = 0 (OPENGL)
+InternalResolution = 1
+AnisotropyLevel = 4
+VerticalSync = True
+BloomHack = 0
+DepthRasterMode = 0
+FrameSkip = 0
+AutoFrameSkip = False
+EOF
+PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="gameconsole,r36s-v20:gameconsole,eeclone:rockchip,rk3326" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$REV1_SAVE" >/dev/null
+for kv in \
+    'AnisotropyLevel = 4' \
+    'VerticalSync = True' \
+    'BloomHack = 0' \
+    'DepthRasterMode = 1' \
+    'FrameSkip = 0' \
+    'AutoFrameSkip = False'
+do
+    grep -Fxq "$kv" "$REV1_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+        echo "FAIL: rev 1->2 upgrade broke '$kv':" >&2
+        cat "$REV1_SAVE/PSP/SYSTEM/ppsspp.ini" >&2
+        exit 1
+    }
+done
+[ "$(cat "$REV1_SAVE/PSP/SYSTEM/.gizlet-profile")" = "rockchip,rk3326.ini:2" ] || {
+    echo "FAIL: rev 1->2 upgrade did not update .gizlet-profile stamp" >&2
+    exit 1
+}
 if [ -n "$(ls -A "$STAGE_CHECK")" ]; then
     echo "FAIL: leftover staging directory in XDG_RUNTIME_DIR: $(ls -A "$STAGE_CHECK")" >&2
     exit 1

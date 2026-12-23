@@ -481,7 +481,9 @@ int main(void) {
     assert_contains(pair2_ini, "AnisotropyLevel = 0\n");
     free(pair2_ini);
 
-    /* 10d. Revision bump (Revision = 2) triggers one-time migration and updates .gizlet-profile stamp. */
+    /* 10d. Revision 1 -> 2 upgrade: ONLY newly introduced rev-2 key (DepthRasterMode)
+       migrates; all rev-1 keys that the user previously reverted back to upstream defaults
+       in 10b MUST remain preserved while .gizlet-profile updates to revision 2. */
     snprintf(pfile, sizeof(pfile), "%s/rockchip,rk3326.ini", prof_dir);
     pf = fopen(pfile, "wb");
     assert(pf != NULL);
@@ -492,16 +494,57 @@ int main(void) {
                                                   prof_dir, dt_g80c, sizeof(dt_g80c),
                                                   matched, sizeof(matched)) == 0);
     v204_ini = read_entire_file(v204_ini_path);
-    assert_contains(v204_ini, "AnisotropyLevel = 0\n");
-    assert_contains(v204_ini, "VerticalSync = False\n");
-    assert_contains(v204_ini, "BloomHack = 2\n");
+    assert_contains(v204_ini, "AnisotropyLevel = 4\n");
+    assert_contains(v204_ini, "VerticalSync = True\n");
+    assert_contains(v204_ini, "BloomHack = 0\n");
     assert_contains(v204_ini, "DepthRasterMode = 1\n");
-    assert_contains(v204_ini, "FrameSkip = 1\n");
-    assert_contains(v204_ini, "AutoFrameSkip = True\n");
+    assert_contains(v204_ini, "FrameSkip = 0\n");
+    assert_contains(v204_ini, "AutoFrameSkip = False\n");
     free(v204_ini);
     v204_stamp = read_entire_file(v204_stamp_path);
     assert(strcmp(v204_stamp, "rockchip,rk3326.ini:2\n") == 0);
     free(v204_stamp);
+
+    /* 10d2. Revision 1 -> 2 upgrade where user already customized DepthRasterMode = 2 (Off):
+       neither DepthRasterMode nor any rev-1 user choices are overwritten. */
+    char save_rev1_custom[512];
+    snprintf(save_rev1_custom, sizeof(save_rev1_custom), "%s/save_rev1_custom", dir);
+    char rev1_sys[600];
+    char rev1_ini_path[640];
+    char rev1_stamp_path[640];
+    snprintf(rev1_sys, sizeof(rev1_sys), "%s/PSP", save_rev1_custom);
+    assert(mkdir(save_rev1_custom, 0755) == 0);
+    assert(mkdir(rev1_sys, 0755) == 0);
+    snprintf(rev1_sys, sizeof(rev1_sys), "%s/PSP/SYSTEM", save_rev1_custom);
+    assert(mkdir(rev1_sys, 0755) == 0);
+    snprintf(rev1_ini_path, sizeof(rev1_ini_path), "%s/ppsspp.ini", rev1_sys);
+    snprintf(rev1_stamp_path, sizeof(rev1_stamp_path), "%s/.gizlet-profile", rev1_sys);
+
+    mf = fopen(rev1_ini_path, "wb");
+    assert(mf != NULL);
+    fputs("[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\n"
+          "AnisotropyLevel = 4\nVerticalSync = True\nBloomHack = 0\n"
+          "DepthRasterMode = 2\nFrameSkip = 0\nAutoFrameSkip = False\n", mf);
+    assert(fclose(mf) == 0);
+    mf = fopen(rev1_stamp_path, "wb");
+    assert(mf != NULL);
+    fputs("rockchip,rk3326.ini:1\n", mf);
+    assert(fclose(mf) == 0);
+
+    assert(ppsspp_apply_save_config_with_profiles(save_rev1_custom, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_g80c, sizeof(dt_g80c),
+                                                  matched, sizeof(matched)) == 0);
+    char *rev1_ini = read_entire_file(rev1_ini_path);
+    assert_contains(rev1_ini, "AnisotropyLevel = 4\n");
+    assert_contains(rev1_ini, "VerticalSync = True\n");
+    assert_contains(rev1_ini, "BloomHack = 0\n");
+    assert_contains(rev1_ini, "DepthRasterMode = 2\n");
+    assert_contains(rev1_ini, "FrameSkip = 0\n");
+    assert_contains(rev1_ini, "AutoFrameSkip = False\n");
+    free(rev1_ini);
+    char *rev1_stamp = read_entire_file(rev1_stamp_path);
+    assert(strcmp(rev1_stamp, "rockchip,rk3326.ini:2\n") == 0);
+    free(rev1_stamp);
 
     /* 10e. Malformed [GizletProfile] revision (containing ':') or unknown metadata key is rejected. */
     snprintf(pfile, sizeof(pfile), "%s/bad,rev.ini", prof_dir);

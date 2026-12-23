@@ -70,8 +70,8 @@ For RK3326 / PX30 (Cortex-A35 + Mali-G31 Panfrost), the profile seeds `Anisotrop
 `bin/launch` records the applied profile and revision (`<profile>:<revision>`, from `[GizletProfile]` `Revision`) in `/save/PSP/SYSTEM/.gizlet-profile`. When a save has no stamp or its stamp differs from the matched profile/revision, `bin/launch` migrates `ppsspp.ini` once before starting PPSSPP:
 
 - Missing keys are seeded from the matched profile.
-- Existing keys that still hold PPSSPP 2.0's untouched upstream defaults (`AnisotropyLevel = 4`, `VerticalSync = True`, `BloomHack = 0`, `DepthRasterMode = 0`, and paired `FrameSkip = 0` with `AutoFrameSkip = False`) are set to the profile's values.
-- Any key the user has customized (including either half of the `FrameSkip` / `AutoFrameSkip` pair) is left untouched.
+- Existing keys that still hold PPSSPP 2.0's untouched upstream defaults (`AnisotropyLevel = 4`, `VerticalSync = True`, `BloomHack = 0`, paired `FrameSkip = 0` with `AutoFrameSkip = False` in Revision 1, and `DepthRasterMode = 0` in Revision 2) are migrated only when they were introduced after the save's previously stamped revision of the same profile.
+- Any key the user has customized (including either half of the `FrameSkip` / `AutoFrameSkip` pair or any setting reverted after an earlier profile revision) is left untouched.
 - Once `.gizlet-profile` matches the current `<profile>:<revision>`, later launches only seed missing keys, so a setting changed inside PPSSPP always sticks.
 
 ## Build, test and package
