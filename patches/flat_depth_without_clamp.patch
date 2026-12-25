@@ -1,0 +1,148 @@
+# Upstream PPSSPP PR #23413 (commit 6045e258): skip fragment shader depth clamp on flat draws at depth limits
+# Preserves early-Z on Mali/mobile GPUs without hardware depth clamp when clip-space Z is [0, W].
+diff --git a/GPU/Common/DrawEngineCommon.cpp b/GPU/Common/DrawEngineCommon.cpp
+index 698aa4be3552..3aedc8d8c8ed 100644
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -617,17 +617,22 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
+ 		flags |= ClipInfoFlags::SoftClipCull;
+ 	}
+ 
+-	if (minProjZ == maxProjZ) {
++	const bool flatZ = minProjZ == maxProjZ;
++	if (flatZ) {
+ 		// Probably a 2D draw. Send it through software transform!
+ 		flags |= ClipInfoFlags::FlatZ | ClipInfoFlags::SoftClipCull;
+ 	}
+ 
+ 	if (needFragmentDepthClamp()) {
++		// A clip space Z of exactly 0 stays 0 when interpolated, so a flat draw on the limit isn't clipped, and doesn't
++		// need the fragment shader clamp, which is slow on big draws like skies (a tenth of Burnout Dominator's frame at
++		// 3x on a Mali-G57). Where the near plane is at -W, rounding can still put parts of it outside.
++		const bool flatInside = flatZ && gstate_c.Use(GPU_USE_ZERO_TO_ONE_DEPTH) && minProjZ >= 0 && maxProjZ <= 65535;
+ 		if (gstate_c.Use(GPU_USE_DEPTH_CLAMP)) {
+ 			if (minProjZ < 0 || maxProjZ > 65535) {
+ 				flags |= ClipInfoFlags::DepthClamp;
+ 			}
+-		} else if (minVertexZ <= 0 || maxVertexZ >= 65535 || (clipsNear && (nearZ < 0 || nearZ > 65535))) {
++		} else if (!flatInside && (minVertexZ <= 0 || maxVertexZ >= 65535 || (clipsNear && (nearZ < 0 || nearZ > 65535)))) {
+ 			// Including vertices right on the limit (Puyo Puyo Fever 2's flat Z = 0 ground): hardware clamp keeps
+ 			// what rounding puts just outside, the clip without it doesn't. On the near plane, losing that is the
+ 			// near clip.
+diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
+index 5880c0dcd684..7b89f58c96d1 100644
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -593,6 +593,10 @@ u32 GPUCommonHW::CheckGPUFeatures() const {
+ 		features |= GPU_USE_FRAGMENT_DEPTH_WRITE;
+ 	}
+ 
++	if (!draw_->GetShaderLanguageDesc().depthMinusOneToOne) {
++		features |= GPU_USE_ZERO_TO_ONE_DEPTH;
++	}
++
+ 	if (draw_->GetDeviceCaps().depthClampSupported) {
+ 		features |= GPU_USE_DEPTH_CLAMP;
+ 	}
+diff --git a/GPU/GPUState.cpp b/GPU/GPUState.cpp
+index 6235a9608dee..6e0e33ab11fc 100644
+--- a/GPU/GPUState.cpp
++++ b/GPU/GPUState.cpp
+@@ -392,7 +392,7 @@ static constexpr const char * g_gpuUseFlagNames[32] = {
+ 	"GPU_USE_ANISOTROPY",
+ 	"GPU_USE_CLEAR_RAM_HACK",
+ 	"GPU_USE_FRAGMENT_DEPTH_WRITE",
+-	"N/A",
++	"GPU_USE_ZERO_TO_ONE_DEPTH",
+ 	"N/A",
+ 	"GPU_USE_16BIT_FORMATS",
+ 	"GPU_USE_DEPTH_CLAMP",
+diff --git a/GPU/GPUState.h b/GPU/GPUState.h
+index 1b509c4fe66d..8262aed871c9 100644
+--- a/GPU/GPUState.h
++++ b/GPU/GPUState.h
+@@ -480,7 +480,8 @@ enum : u32 {
+ 	GPU_USE_ANISOTROPY = FLAG_BIT(8),
+ 	GPU_USE_CLEAR_RAM_HACK = FLAG_BIT(9),
+ 	GPU_USE_FRAGMENT_DEPTH_WRITE = FLAG_BIT(10),  // gl_FragDepth. GLES 2 doesn't have it.
+-	// Free bit: 11-12
++	GPU_USE_ZERO_TO_ONE_DEPTH = FLAG_BIT(11),  // Clip space Z goes from 0 to W, not from -W.
++	// Free bit: 12
+ 	GPU_USE_16BIT_FORMATS = FLAG_BIT(13),
+ 	GPU_USE_DEPTH_CLAMP = FLAG_BIT(14),
+ 	GPU_USE_SAMPLER_LOD_CONTROL = FLAG_BIT(15),
+diff --git a/unittest/TestBoundingBox.cpp b/unittest/TestBoundingBox.cpp
+index 124976574f46..c3779e017564 100644
+--- a/unittest/TestBoundingBox.cpp
++++ b/unittest/TestBoundingBox.cpp
+@@ -171,17 +171,19 @@ static bool RefTestBoundingBoxFast(const float *cullMatrix, const void *vdata, c
+ 		flags |= ClipInfoFlags::SoftClipCull;
+ 	}
+ 
+-	if (minProjZ == maxProjZ) {
++	const bool flatZ = minProjZ == maxProjZ;
++	if (flatZ) {
+ 		// Probably a 2D draw. Send it through software transform!
+ 		flags |= ClipInfoFlags::FlatZ | ClipInfoFlags::SoftClipCull;
+ 	}
+ 
+ 	if (needFragmentDepthClamp()) {
++		const bool flatInside = flatZ && gstate_c.Use(GPU_USE_ZERO_TO_ONE_DEPTH) && minProjZ >= 0 && maxProjZ <= 65535;
+ 		if (gstate_c.Use(GPU_USE_DEPTH_CLAMP)) {
+ 			if (minProjZ < 0 || maxProjZ > 65535) {
+ 				flags |= ClipInfoFlags::DepthClamp;
+ 			}
+-		} else if (minVertexZ <= 0 || maxVertexZ >= 65535 || (clipsNear && (nearZ < 0 || nearZ > 65535))) {
++		} else if (!flatInside && (minVertexZ <= 0 || maxVertexZ >= 65535 || (clipsNear && (nearZ < 0 || nearZ > 65535)))) {
+ 			// Including vertices right on the limit (Puyo Puyo Fever 2's flat Z = 0 ground): hardware clamp keeps
+ 			// what rounding puts just outside, the clip without it doesn't. On the near plane, losing that is the
+ 			// near clip.
+@@ -272,6 +274,39 @@ static void MakeBoundingBoxDraw(BoundingBoxRng &rng, const VertexDecoder &dec, u
+ 	}
+ }
+ 
++// Flat draws right on the depth limits only need the fragment shader depth clamp when clip space Z starts at -W.
++static bool TestFlatDepthClamp() {
++	const u32 oldUseFlags = gstate_c.GetUseFlags();
++	VertexDecoderOptions opts{};
++	VertexDecoder dec{};
++	dec.SetVertexType(GetVertTypeID(GE_VTYPE_POS_FLOAT, 0), opts, nullptr);
++	const float verts[4][3] = { { -0.5f, -0.5f, 0.0f }, { 0.5f, -0.5f, 0.0f }, { -0.5f, 0.5f, 0.5f }, { 0.5f, 0.5f, 0.5f } };
++	const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
++	gstate.minz = GE_CMD_MINZ << 24;
++	gstate.maxz = (GE_CMD_MAXZ << 24) | 0xFFFF;
++	gstate.depthClipEnable = (GE_CMD_DEPTHCLIPENABLE << 24) | 1;
++
++	static const struct { float scale, center; bool zeroToOne, clamp; } cases[] = {
++		{ 0.0f, 0.0f, true, false },
++		{ 0.0f, 65535.0f, true, false },
++		{ 0.0f, 0.0f, false, true },
++		{ 0.0f, 65535.0f, false, true },
++		{ 0.0f, -16.0f, true, true },
++		{ 0.0f, 65600.0f, true, true },
++		{ 1000.0f, 0.0f, true, true },  // Not flat.
++	};
++	for (const auto &c : cases) {
++		gstate_c.SetUseFlags(c.zeroToOne ? GPU_USE_ZERO_TO_ONE_DEPTH : 0);
++		gstate.viewportzscale = (GE_CMD_VIEWPORTZSCALE << 24) | ToFloat24(c.scale);
++		gstate.viewportzcenter = (GE_CMD_VIEWPORTZCENTER << 24) | ToFloat24(c.center);
++		ClipInfoFlags flags{};
++		EXPECT_TRUE(DrawEngineCommon::TestBoundingBoxFast(identity, verts, nullptr, 4, &dec, GE_VTYPE_POS_FLOAT, &flags));
++		EXPECT_EQ_INT((flags & ClipInfoFlags::DepthClampFragment) != 0, c.clamp);
++	}
++	gstate_c.SetUseFlags(oldUseFlags);
++	return true;
++}
++
+ // The vectorized TestBoundingBoxFast against the one-vertex-at-a-time version it replaced: the same result and
+ // flags for random draws in every position and index format.
+ bool TestBoundingBoxFast() {
+@@ -342,6 +377,7 @@ bool TestBoundingBoxFast() {
+ 		}
+ 	}
+ 
++	const bool flatResult = TestFlatDepthClamp();
+ 	gstate = savedState;
+-	return true;
++	return flatResult;
+ }

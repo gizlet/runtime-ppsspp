@@ -8,4 +8,11 @@ exports_files([
     "opengl_depth_blit_before_pass.patch",
     "curves_clip_near_plane_only.patch",
     "sas_mix_on_emulation_thread.patch",
+    "vulkan_display_kmsdrm.patch",
+    "vulkan_drop_centroid_sampling.patch",
+    "flat_depth_without_clamp.patch",
+    "framebuffer_decimation_keep.patch",
+    "reinterpret_skip_copy_back.patch",
+    "self_texture_share_copy.patch",
+    "vulkan_disable_msaa_no_rp2.patch",
 ])

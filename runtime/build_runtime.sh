@@ -62,6 +62,7 @@ forbidden=$(find "$root" \( \
     -name 'libdl.so*' -o -name 'librt.so*' -o -name 'ld-linux-aarch64*' -o \
     -name 'libstdc++*' -o -name 'libgcc_s*' -o \
     -name 'libEGL*.so*' -o -name 'libGLES*.so*' -o -name 'libGL*.so*' -o \
+    -name 'libvulkan*.so*' -o \
     -name 'libgbm*.so*' -o -name 'libdrm*.so*' -o -path '*/lib/dri/*' -o -path '*/lib/*/dri/*' -o \
     -name 'libasound*.so*' -o -name 'libSDL2*.so*' -o -name 'libudev*.so*' -o \
     -name 'libz.so*' -o -name 'libzstd*.so*' \

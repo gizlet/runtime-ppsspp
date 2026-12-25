@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1364,30 +1365,66 @@ static int write_profile_stamp_at(int sys_fd, const char *stamp) {
 }
 
 /*
+ * Parse the previously applied revision when cur_stamp matches "<profile_name>:<digits>".
+ * Returns 0 when no stamp existed, the profile name changed, or the revision is not numeric.
+ */
+static unsigned long parse_applied_profile_rev(const char *profile_name, const char *cur_stamp) {
+    if (!profile_name || !cur_stamp || !cur_stamp[0]) {
+        return 0;
+    }
+    size_t plen = strlen(profile_name);
+    if (strncmp(cur_stamp, profile_name, plen) != 0 || cur_stamp[plen] != ':') {
+        return 0;
+    }
+    const char *rev_str = cur_stamp + plen + 1;
+    if (!isdigit((unsigned char)rev_str[0])) {
+        return 0;
+    }
+    unsigned long rev = 0;
+    for (const char *p = rev_str; *p; p++) {
+        if (!isdigit((unsigned char)*p)) {
+            return 0;
+        }
+        unsigned long digit = (unsigned long)(*p - '0');
+        if (rev > (ULONG_MAX - digit) / 10UL) {
+            return 0;
+        }
+        rev = rev * 10UL + digit;
+    }
+    return rev;
+}
+
+/*
  * Keys that PPSSPP 2.0 writes with desktop-oriented upstream defaults on first run.
  * During a one-time profile migration (when .gizlet-profile is absent or differs from
- * the selected <profile>:<revision>), these keys are upgraded ONLY if they still hold
- * PPSSPP 2.0's untouched upstream default; any user-customized value is preserved.
+ * the selected <profile>:<revision>), only keys introduced AFTER the previously stamped
+ * revision of the same profile (prev_rev) are eligible, and ONLY if they still hold
+ * PPSSPP 2.0's untouched upstream default; any user-customized value (including settings
+ * the user explicitly reverted after an earlier profile revision) is preserved.
  */
 static int is_upstream_default_migratable(const char *section, const char *key,
-                                          const char *cur_val, int frameskip_pair_untouched) {
+                                          const char *cur_val, int frameskip_pair_untouched,
+                                          unsigned long prev_rev) {
     if (strcmp(section, "Graphics") != 0) {
         return 0;
     }
     if (strcmp(key, "AnisotropyLevel") == 0) {
-        return strcmp(cur_val, "4") == 0;
+        return prev_rev < 1UL && strcmp(cur_val, "4") == 0;
     }
     if (strcmp(key, "VerticalSync") == 0) {
-        return ci_equals(cur_val, "True");
+        return prev_rev < 1UL && ci_equals(cur_val, "True");
     }
     if (strcmp(key, "BloomHack") == 0) {
-        return strcmp(cur_val, "0") == 0;
+        return prev_rev < 1UL && strcmp(cur_val, "0") == 0;
+    }
+    if (strcmp(key, "DepthRasterMode") == 0) {
+        return prev_rev < 2UL && strcmp(cur_val, "0") == 0;
     }
     if (strcmp(key, "FrameSkip") == 0) {
-        return frameskip_pair_untouched && strcmp(cur_val, "0") == 0;
+        return prev_rev < 1UL && frameskip_pair_untouched && strcmp(cur_val, "0") == 0;
     }
     if (strcmp(key, "AutoFrameSkip") == 0) {
-        return frameskip_pair_untouched && ci_equals(cur_val, "False");
+        return prev_rev < 1UL && frameskip_pair_untouched && ci_equals(cur_val, "False");
     }
     return 0;
 }
@@ -1413,10 +1450,11 @@ static int apply_profile_at(int sys_fd, int prof_fd, const char *profile_name) {
     }
 
     int migrate = (stamp_rc == 0 || strcmp(cur_stamp, expected_stamp) != 0);
+    unsigned long prev_rev = (stamp_rc > 0) ? parse_applied_profile_rev(profile_name, cur_stamp) : 0UL;
     int frameskip_pair_untouched = 0;
     int rc = 0;
 
-    if (migrate) {
+    if (migrate && prev_rev < 1UL) {
         /* Snapshot FrameSkip & AutoFrameSkip together before modifying either key so
            user customization of either half (e.g. FrameSkip = 2 with AutoFrameSkip = False)
            preserves both halves untouched. */
@@ -1459,7 +1497,7 @@ static int apply_profile_at(int sys_fd, int prof_fd, const char *profile_name) {
             }
         } else if (cur_rc == 1 &&
                    is_upstream_default_migratable(e->section, e->key, cur_val,
-                                                  frameskip_pair_untouched) &&
+                                                  frameskip_pair_untouched, prev_rev) &&
                    strcmp(cur_val, e->value) != 0) {
             if (set_ini_key_at(sys_fd, "ppsspp.ini", e->section, e->key, e->value, 0) != 0) {
                 rc = -1;

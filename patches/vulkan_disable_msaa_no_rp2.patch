@@ -1,0 +1,20 @@
+# Upstream PPSSPP commit 71332629: disable Vulkan MSAA when vkCreateRenderPass2 function pointer is missing
+diff --git a/Common/GPU/Vulkan/thin3d_vulkan.cpp b/Common/GPU/Vulkan/thin3d_vulkan.cpp
+index ff219727ad0f..420bf6675d77 100644
+--- a/Common/GPU/Vulkan/thin3d_vulkan.cpp
++++ b/Common/GPU/Vulkan/thin3d_vulkan.cpp
+@@ -1262,12 +1262,10 @@ VKContext::VKContext(VulkanContext *vulkan, bool useRenderThread)
+ 		multisampleAllowed = false;
+ 	}
+ 
+-	if (!vulkan->Extensions().KHR_create_renderpass2) {
++	// The function is missing in a replacement Adreno driver that has the extension, "EggNS mesa skyport".
++	if (!vulkan->Extensions().KHR_create_renderpass2 || !vkCreateRenderPass2) {
+ 		WARN_LOG(Log::G3D, "KHR_create_renderpass2 not supported, disabling multisampling");
+ 		multisampleAllowed = false;
+-	} else {
+-		// This is hit using a replacement adreno driver, "EggNS mesa skyport".
+-		// _dbg_assert_(vkCreateRenderPass2 != nullptr);
+ 	}
+ 
+ 	// We limit multisampling functionality to reasonably recent and known-good tiling GPUs.

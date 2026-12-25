@@ -21,8 +21,8 @@ and Debian source package versions) is published alongside each release as
 - Upstream: <https://github.com/libsdl-org/SDL> (`release-3.4.22`) and
   <https://github.com/libsdl-org/SDL_ttf> (`release-3.2.2`)
 - License: `Zlib`
-- Configured for KMSDRM, OpenGL/OpenGL ES, ALSA, and evdev/udev (with X11,
-  Wayland, PulseAudio, JACK, PipeWire, and Vulkan disabled).
+- Configured for KMSDRM, OpenGL/OpenGL ES, Vulkan (`dlopen` loader only, no `DT_NEEDED`),
+  ALSA, and evdev/udev (with X11, Wayland, PulseAudio, JACK, and PipeWire disabled).
 
 ### Gizlet Runtime Launcher (`bin/launch`)
 - Repository: <https://github.com/gizlet/runtime-ppsspp>

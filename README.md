@@ -37,7 +37,7 @@ At every launch the runner rewrites the managed entries of `[ControlMapping]` fr
 ## What `runtime.sqfs` contains
 
 - `bin/launch`: the static C runner (`app/launch.c`, `app/ppsspp_cfg.c`).
-- `usr/lib/ppsspp/PPSSPPSDL` and its assets, compiled with `-march=armv8-a -mtune=cortex-a35 -O3` (universal ARMv8-A ISA, tuned for in-order Cortex-A35 scheduling).
+- `usr/lib/ppsspp/PPSSPPSDL` and its assets, compiled with `-march=armv8-a -mtune=cortex-a35 -O3 -flto=auto -fno-semantic-interposition -fomit-frame-pointer` (universal ARMv8-A ISA, link-time optimized and tuned for in-order Cortex-A35 scheduling).
 - `usr/lib/ppsspp/lib/libSDL3.so.0*`: the only bundled shared library (SDL3_ttf is linked statically); everything else resolves from Runtime 1.
 - `usr/share/gizlet-ppsspp/profiles/*.ini`: per-SoC default profiles (below).
 - `usr/share/doc/{ppsspp,sdl3,sdl3-ttf}/copyright`, plus empty mountpoints and `/etc` placeholders for the private namespace.
@@ -49,10 +49,13 @@ The build and the smoke test reject any library Runtime 1 already provides; the 
 The build applies these patches onto pinned PPSSPP `v2.0` (`patches/`):
 
 - Use the Gizlet Sans fonts from `GIZLET_FONT_DIR` (Runtime 1) as text fallbacks, and map the controller Guide button to nothing so Fn stays with Gizlet OS.
-- Upstream PPSSPP 2.0.1 Mali/OpenGL ES and low-core ARM performance and rendering fixes:
-  - Skip fragment shader depth clamp (`gl_FragDepth`) on skinned draws when hardware depth clamp is unavailable (PPSSPP #23384 / `f1be663a`).
+- Enable Vulkan direct-to-display on SDL3 KMSDRM via `VK_KHR_display` and `VK_EXT_acquire_drm_display` (`patches/vulkan_display_kmsdrm.patch`), using `dlopen` for `libvulkan.so.1` and Runtime 1 ICDs via `VK_DRIVER_FILES` with zero `libvulkan`/`libdrm` `DT_NEEDED`.
+- Upstream PPSSPP 2.0.1 / 2.0.2 Mali/OpenGL ES, Vulkan and low-core ARM performance and rendering fixes:
+  - Skip fragment shader depth clamp (`gl_FragDepth`) on skinned draws when hardware depth clamp is unavailable (PPSSPP #23384 / `f1be663a`) and on flat draws at the depth limits when clip-space Z is `[0, W]` (PPSSPP #23413 / `6045e258`).
+  - Stop interpolating Vulkan texture coordinates and colors at `centroid` (PPSSPP #23379 / `db369113`) and disable Vulkan MSAA when `vkCreateRenderPass2` is missing (`71332629`).
   - Copy color between distinct framebuffers with `glCopyTexSubImage2D` instead of `glCopyImageSubData` on OpenGL/GLES (PPSSPP #23464 / `9bb9b31b`).
   - Align `GLRRenderPassAction` with `Draw::RPAction` and hoist depth blits before passes that have not used depth yet (PPSSPP #23465 / `e097327b`).
+  - Skip converting a reinterpreted framebuffer back when only read (PPSSPP #23395 / `97307c5e`), share one self-texturing copy across downscale strips (PPSSPP #23399 / `48bab982`), and keep periodic framebuffers recreated soon after decimation (`087badec`).
   - Software-clip curved patches only at the near plane when `clip_distance` is unavailable (PPSSPP #23449 / `876ca841`).
   - Mix SAS audio on the emulation thread by default and synchronize before channel mixing when threaded (PPSSPP #23416 / `0278d26b` and #23440 / `0b85bb79`).
 
@@ -60,15 +63,15 @@ The build applies these patches onto pinned PPSSPP `v2.0` (`patches/`):
 
 `runtime.sqfs` ships PPSSPP default profiles under `/usr/share/gizlet-ppsspp/profiles/` (`default.ini`, `rockchip,rk3326.ini`, `rockchip,px30.ini`). At launch, `bin/launch` reads the host Device Tree `compatible` list (`/sys/firmware/devicetree/base/compatible`, ordered most-specific board to SoC; `GIZLET_PPSSPP_COMPATIBLE` overrides it for testing), selects the first matching `<compatible>.ini` or falls back to `default.ini`, and applies its keys to `/save/PSP/SYSTEM/ppsspp.ini`.
 
-For RK3326 / PX30 (Cortex-A35 + Mali-G31 Panfrost), the profile seeds `AnisotropyLevel = 0`, `VerticalSync = False`, `BloomHack = 2`, `FrameSkip = 1` and `AutoFrameSkip = True` alongside `GraphicsBackend = 0 (OPENGL)` and `InternalResolution = 1`. `default.ini` sets only the backend and resolution.
+For RK3326 / PX30 (Cortex-A35 + Mali-G31 Panfrost), the profile seeds `AnisotropyLevel = 0`, `VerticalSync = False`, `BloomHack = 2`, `DepthRasterMode = 1`, `FrameSkip = 1` and `AutoFrameSkip = True` alongside `GraphicsBackend = 0 (OPENGL)` and `InternalResolution = 1`. `default.ini` sets only the backend and resolution.
 
 ### One-time profile migration
 
 `bin/launch` records the applied profile and revision (`<profile>:<revision>`, from `[GizletProfile]` `Revision`) in `/save/PSP/SYSTEM/.gizlet-profile`. When a save has no stamp or its stamp differs from the matched profile/revision, `bin/launch` migrates `ppsspp.ini` once before starting PPSSPP:
 
 - Missing keys are seeded from the matched profile.
-- Existing keys that still hold PPSSPP 2.0's untouched upstream defaults (`AnisotropyLevel = 4`, `VerticalSync = True`, `BloomHack = 0`, and paired `FrameSkip = 0` with `AutoFrameSkip = False`) are set to the profile's values.
-- Any key the user has customized (including either half of the `FrameSkip` / `AutoFrameSkip` pair) is left untouched.
+- Existing keys that still hold PPSSPP 2.0's untouched upstream defaults (`AnisotropyLevel = 4`, `VerticalSync = True`, `BloomHack = 0`, paired `FrameSkip = 0` with `AutoFrameSkip = False` in Revision 1, and `DepthRasterMode = 0` in Revision 2) are migrated only when they were introduced after the save's previously stamped revision of the same profile.
+- Any key the user has customized (including either half of the `FrameSkip` / `AutoFrameSkip` pair or any setting reverted after an earlier profile revision) is left untouched.
 - Once `.gizlet-profile` matches the current `<profile>:<revision>`, later launches only seed missing keys, so a setting changed inside PPSSPP always sticks.
 
 ## Build, test and package
