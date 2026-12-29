@@ -1,9 +1,7 @@
 #!/bin/sh
-# Builds slim SDL3 (shared libSDL3.so.0) and SDL3_ttf (static libSDL3_ttf.a)
-# inside the pinned Debian forky sysroot.
-# Video: KMSDRM + OpenGL/GLES + Vulkan (dlopen) + offscreen/dummy. Audio: ALSA + dummy.
-# Input: evdev/udev + HIDAPI joystick (no libusb).
-# Disabled: X11, Wayland, PulseAudio, JACK, PipeWire, OSS, Sndio, D-Bus, tests.
+# Builds compile-time SDL3 ABI headers/link library (libSDL3.so.0, NEVER shipped
+# in runtime.sqfs — supplied at run time by Gizlet OS Runtime 1) and static
+# SDL3_ttf (libSDL3_ttf.a) inside the pinned Debian forky sysroot.
 set -eu
 
 out_tar=$1
@@ -15,15 +13,6 @@ mkdir -p "$work" "$stage"
 tar -xzf /in/SDL3.tar.gz -C "$work"
 sdl3_src=$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'SDL3-*' | head -n 1)
 [ -n "$sdl3_src" ] || { echo "missing SDL3 source dir" >&2; exit 1; }
-
-patch_names=""
-if [ -d /in/patches ]; then
-    for p in /in/patches/*.patch; do
-        [ -f "$p" ] || continue
-        patch --batch --fuzz=0 -d "$sdl3_src" -p1 < "$p"
-        patch_names="${patch_names:+$patch_names, }patches/${p##*/[0-9][0-9]_}"
-    done
-fi
 
 cmake -S "$sdl3_src" -B "$work/sdl3-build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -107,13 +96,7 @@ DESTDIR="$stage" cmake --install "$work/ttf-build"
 # Rewrite absolute staging paths in installed CMake/pkg-config files to /usr so
 # CMake finds SDL3 and SDL3_ttf under any staging prefix via CMAKE_PREFIX_PATH.
 mkdir -p "$stage/usr/share/doc/sdl3" "$stage/usr/share/doc/sdl3-ttf"
-{
-    if [ -n "$patch_names" ]; then
-        echo "SDL3 (patched by https://github.com/gizlet/runtime-ppsspp with $patch_names):"
-        echo
-    fi
-    cat "$sdl3_src/LICENSE.txt"
-} > "$stage/usr/share/doc/sdl3/copyright"
+cp "$sdl3_src/LICENSE.txt" "$stage/usr/share/doc/sdl3/copyright"
 cp "$ttf_src/LICENSE.txt" "$stage/usr/share/doc/sdl3-ttf/copyright"
 
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \

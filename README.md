@@ -2,7 +2,7 @@
 
 Package ID: `io.gizlet.runtime-ppsspp` (`kind = "runtime"`, Schema 3)
 
-Shared `kind = "runtime"` PPSSPP v2.0 runtime for PSP games and homebrew, built from pinned upstream PPSSPP v2.0 source against a minimal SDL3 (KMSDRM/EGL/GLES/ALSA). It reuses Gizlet OS `Runtime 1` for glibc, Mesa, ALSA, FreeType, libpng16 and the other system libraries instead of bundling them, and requires Gizlet OS 0.11.9 or later. The Debian forky snapshot in `third_party/debian/packages.json` follows gizlet/os `runtime/packages.json`.
+Shared `kind = "runtime"` PPSSPP v2.0 runtime for PSP games and homebrew, built from pinned upstream PPSSPP v2.0 source against SDL3 (KMSDRM/EGL/GLES/Vulkan/ALSA). It reuses Gizlet OS `Runtime 1` for glibc, Mesa, ALSA, SDL3 (`libSDL3.so.0`), FreeType, libpng16 and all other shared system libraries instead of bundling them. The Debian forky snapshot in `third_party/debian/packages.json` follows gizlet/os `runtime/packages.json`.
 
 Invariants for contributors: [AGENTS.md](AGENTS.md). Cross-repo runtime contract: [runtimes.md](https://github.com/gizlet/skill/blob/main/skills/gizlet-dev/references/runtimes.md).
 
@@ -37,18 +37,15 @@ At every launch the runner rewrites the managed entries of `[ControlMapping]` fr
 ## What `runtime.sqfs` contains
 
 - `bin/launch`: the static C runner (`app/launch.c`, `app/ppsspp_cfg.c`).
-- `usr/lib/ppsspp/PPSSPPSDL` and its assets, compiled with `-march=armv8-a -mtune=cortex-a35 -O3 -flto=auto -fno-semantic-interposition -fomit-frame-pointer` (universal ARMv8-A ISA, link-time optimized and tuned for in-order Cortex-A35 scheduling).
-- `usr/lib/ppsspp/lib/libSDL3.so.0*`: the only bundled shared library (SDL3_ttf is linked statically); everything else resolves from Runtime 1.
+- `usr/lib/ppsspp/PPSSPPSDL` and its assets, compiled with `-march=armv8-a -mtune=cortex-a35 -O3 -flto=auto -fno-semantic-interposition -fomit-frame-pointer` (universal ARMv8-A ISA, link-time optimized and tuned for in-order Cortex-A35 scheduling). `SDL3_ttf` is linked statically; `libSDL3.so.0` and every other shared library resolve from Gizlet OS Runtime 1.
 - `usr/share/gizlet-ppsspp/profiles/*.ini`: per-SoC default profiles (below).
-- `usr/share/doc/{ppsspp,sdl3,sdl3-ttf}/copyright`, plus empty mountpoints and `/etc` placeholders for the private namespace.
+- `usr/share/doc/{ppsspp,sdl3-ttf}/copyright`, plus empty mountpoints and `/etc` placeholders for the private namespace.
 
-The build and the smoke test reject any library Runtime 1 already provides; the full list is in [AGENTS.md](AGENTS.md).
+The build and the smoke test reject any library Runtime 1 already provides (including `libSDL2*` and `libSDL3*`); the full list is in [AGENTS.md](AGENTS.md).
 
 ## Upstream patches
 
-The build applies `patches/sdl3_kmsdrm_opaque_scanout.patch` onto pinned SDL3 `3.4.22` (aligning `KMSDRM_FBFromBO()` with upstream SDL2 PR #16928 so primary-plane scanout registers alpha-bearing GBM BOs with their matching opaque fourcc such as `XRGB8888`, preventing black screens on display controllers like Allwinner H700 DE33 that blend `ARGB8888` primary planes by pixel alpha).
-
-It also applies these patches onto pinned PPSSPP `v2.0` (`patches/`):
+It applies these patches onto pinned PPSSPP `v2.0` (`patches/`):
 
 - Use the Gizlet Sans fonts from `GIZLET_FONT_DIR` (Runtime 1) as text fallbacks, and map the controller Guide button to nothing so Fn stays with Gizlet OS.
 - Enable Vulkan direct-to-display on SDL3 KMSDRM via `VK_KHR_display` and `VK_EXT_acquire_drm_display` (`patches/vulkan_display_kmsdrm.patch`), using `dlopen` for `libvulkan.so.1` and Runtime 1 ICDs via `VK_DRIVER_FILES` with zero `libvulkan`/`libdrm` `DT_NEEDED`.

@@ -166,8 +166,6 @@ def _sdl3_bundle_impl(ctx):
         ctx.file.sdl3_src: "SDL3.tar.gz",
         ctx.file.sdl3_ttf_src: "SDL3_ttf.tar.gz",
     }
-    for idx, p in enumerate(ctx.files.patches):
-        inputs[p] = "patches/%s_%s" % (("0" + str(idx))[-2:], p.basename)
     krun_action(
         ctx,
         root_disk = ctx.file.sysroot,
@@ -182,7 +180,7 @@ def _sdl3_bundle_impl(ctx):
         cpus = 4,
         mem = 6144,
         mnemonic = "BuildSDL3",
-        progress_message = "Building slim SDL3 + SDL3_ttf inside forky sysroot",
+        progress_message = "Building compile-time SDL3 ABI bundle + static SDL3_ttf inside forky sysroot",
     )
     return [DefaultInfo(files = depset([out_tar]))]
 
@@ -192,7 +190,6 @@ sdl3_bundle = rule(
         "sysroot": attr.label(mandatory = True, allow_single_file = [".sqfs"]),
         "sdl3_src": attr.label(mandatory = True, allow_single_file = [".tar.gz"]),
         "sdl3_ttf_src": attr.label(mandatory = True, allow_single_file = [".tar.gz"]),
-        "patches": attr.label_list(allow_files = [".patch"]),
         "script": attr.label(default = Label(":build_sdl3.sh"), allow_single_file = True),
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = SOURCE_DATE_EPOCH),

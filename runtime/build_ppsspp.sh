@@ -55,8 +55,6 @@ cmake -S "$src" -B "$work/build" -G Ninja \
     -DCMAKE_C_FLAGS="$OPT_FLAGS" \
     -DCMAKE_CXX_FLAGS="$OPT_FLAGS" \
     -DCMAKE_EXE_LINKER_FLAGS="-flto=auto -Wl,-O1,--gc-sections,-rpath-link,$sdl_stage/usr/lib/aarch64-linux-gnu" \
-    -DCMAKE_INSTALL_RPATH='$ORIGIN/lib' \
-    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
     -DOPENGL_LIBRARIES="-Wl,--push-state,--no-as-needed,-lGLESv2,-lEGL,--pop-state" \
     -DUSING_GLES2=ON \
     -DUSING_EGL=OFF \
