@@ -785,7 +785,9 @@ gr_out=$(PATH="$FAKE_BIN:$PATH" \
     G31_RENDER_NODE=/dev/dri/renderD129 \
     G31_DIAGNOSTIC=1 \
     "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$gr_save")
+expect_gpu_latch=0
 if [ "$CREATED_GPU_LATCH" -eq 1 ]; then
+    expect_gpu_latch=1
     rm -f /run/gizlet/gpu-driver
     CREATED_GPU_LATCH=0
 fi
@@ -811,7 +813,7 @@ do
         exit 1
     }
 done
-if [ "$CREATED_GPU_LATCH" -eq 1 ]; then
+if [ "$expect_gpu_latch" -eq 1 ]; then
     printf '%s\n' "$gr_out" | grep -Fxq 'LATCH=g31' || {
         echo "FAIL: /run/gizlet/gpu-driver latch not propagated to gizlet-run:" >&2
         printf '%s\n' "$gr_out" >&2
