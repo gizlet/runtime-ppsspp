@@ -41,6 +41,8 @@ OPT_FLAGS="-march=armv8-a -mtune=cortex-a35 -O3 -flto=auto -fno-semantic-interpo
 
 cmake -S "$src" -B "$work/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_DATADIR=lib \
     -DCMAKE_AR="$GCC_AR" \
     -DCMAKE_RANLIB="$GCC_RANLIB" \
     -DCMAKE_NM="$GCC_NM" \

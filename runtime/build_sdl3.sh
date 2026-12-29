@@ -16,6 +16,15 @@ tar -xzf /in/SDL3.tar.gz -C "$work"
 sdl3_src=$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'SDL3-*' | head -n 1)
 [ -n "$sdl3_src" ] || { echo "missing SDL3 source dir" >&2; exit 1; }
 
+patch_names=""
+if [ -d /in/patches ]; then
+    for p in /in/patches/*.patch; do
+        [ -f "$p" ] || continue
+        patch --batch --fuzz=0 -d "$sdl3_src" -p1 < "$p"
+        patch_names="${patch_names:+$patch_names, }patches/${p##*/[0-9][0-9]_}"
+    done
+fi
+
 cmake -S "$sdl3_src" -B "$work/sdl3-build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
@@ -98,7 +107,13 @@ DESTDIR="$stage" cmake --install "$work/ttf-build"
 # Rewrite absolute staging paths in installed CMake/pkg-config files to /usr so
 # CMake finds SDL3 and SDL3_ttf under any staging prefix via CMAKE_PREFIX_PATH.
 mkdir -p "$stage/usr/share/doc/sdl3" "$stage/usr/share/doc/sdl3-ttf"
-cp "$sdl3_src/LICENSE.txt" "$stage/usr/share/doc/sdl3/copyright"
+{
+    if [ -n "$patch_names" ]; then
+        echo "SDL3 (patched by https://github.com/gizlet/runtime-ppsspp with $patch_names):"
+        echo
+    fi
+    cat "$sdl3_src/LICENSE.txt"
+} > "$stage/usr/share/doc/sdl3/copyright"
 cp "$ttf_src/LICENSE.txt" "$stage/usr/share/doc/sdl3-ttf/copyright"
 
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \

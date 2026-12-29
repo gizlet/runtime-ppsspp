@@ -221,6 +221,66 @@ static int copy_file(const char *src, const char *dst, mode_t mode) {
     return n < 0 ? -1 : 0;
 }
 
+static int copy_small_reg_file_nofollow(const char *src, const char *dst, mode_t mode) {
+    int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 4096) {
+        close(in);
+        return -1;
+    }
+    int out = open(dst, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    char buf[512];
+    ssize_t n;
+    for (;;) {
+        n = read(in, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                n = -1;
+                break;
+            }
+            off += w;
+        }
+        if (n < 0) {
+            break;
+        }
+    }
+    int chmod_rc = (n == 0) ? fchmod(out, mode) : -1;
+    close(in);
+    if (close(out) != 0 || n < 0 || chmod_rc != 0) {
+        unlink(dst);
+        return -1;
+    }
+    return 0;
+}
+
+static void append_env_kv(char **env, int *ei, int cap, const char *key, const char *val) {
+    if (!val || !val[0] || *ei >= cap - 1) {
+        return;
+    }
+    char *entry = NULL;
+    if (asprintf(&entry, "%s=%s", key, val) < 0) {
+        _exit(1);
+    }
+    env[(*ei)++] = entry;
+}
+
 static int write_text_file(const char *path, const char *text) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -985,7 +1045,14 @@ int main(int argc, char **argv) {
     const char *sdl_vdrv = getenv("SDL_VIDEO_DRIVER");
     const char *sdl_adrv = getenv("SDL_AUDIO_DRIVER");
     const char *sdl_gc = getenv("SDL_GAMECONTROLLERCONFIG");
+    const char *gpu_driver = getenv("GIZLET_GPU_DRIVER");
+    const char *gl_sw = getenv("LIBGL_ALWAYS_SOFTWARE");
     const char *vk_drivers = getenv("VK_DRIVER_FILES");
+    const char *pan_vk = getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER");
+    const char *pvr_vk = getenv("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER");
+    const char *g31_node = getenv("G31_RENDER_NODE");
+    const char *g31_diag = getenv("G31_DIAGNOSTIC");
+    const char *mesa_glthread = getenv("mesa_glthread");
     const char *dry_run_env = getenv("GIZLET_PPSSPP_DRY_RUN");
 
     gid_t dev_groups[32];
@@ -1217,6 +1284,19 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Forward the boot-latched GPU driver selection to Runtime 1's gizlet-run. */
+    {
+        struct stat gd_st;
+        if (lstat("/run/gizlet/gpu-driver", &gd_st) == 0 && S_ISREG(gd_st.st_mode)) {
+            char gd_dir[PATH_MAX + 64], gd_dst[PATH_MAX + 64];
+            snprintf(gd_dir, sizeof(gd_dir), "%s/run/gizlet", root_dir);
+            snprintf(gd_dst, sizeof(gd_dst), "%s/run/gizlet/gpu-driver", root_dir);
+            if (mkdir_p(gd_dir, 0755) == 0) {
+                (void)copy_small_reg_file_nofollow("/run/gizlet/gpu-driver", gd_dst, 0644);
+            }
+        }
+    }
+
     /* Bind Runtime 1 and map /lib/ld-linux-aarch64.so.1 -> Runtime 1 loader. */
     char rt1_dst[PATH_MAX + 64];
     snprintf(rt1_dst, sizeof(rt1_dst), "%s/data/device/runtime/1", root_dir);
@@ -1322,10 +1402,21 @@ int main(int argc, char **argv) {
     char rom_path[PATH_MAX + 32];
     snprintf(rom_path, sizeof(rom_path), "/game/%s", entry_arg);
 
+    /* Prefer Runtime 1's gizlet-run as the single source of truth for GPU
+       (Mesa / g31 / PanVK / PowerVR), EGL, GBM, ALSA, PipeWire, and shader cache. */
+    (void)chdir("/usr/lib/ppsspp");
+    int use_gizlet_run = (access("/data/device/runtime/1/bin/gizlet-run", X_OK) == 0);
+    const char *exec_path = use_gizlet_run
+        ? "/data/device/runtime/1/bin/gizlet-run"
+        : "/usr/lib/ppsspp/PPSSPPSDL";
+
     int extra_count = (extra_idx < argc) ? (argc - extra_idx) : 0;
-    char **child_argv = calloc((size_t)(7 + extra_count), sizeof(char *));
+    char **child_argv = calloc((size_t)(8 + extra_count), sizeof(char *));
     if (!child_argv) _exit(1);
     int ai = 0;
+    if (use_gizlet_run) {
+        child_argv[ai++] = "/data/device/runtime/1/bin/gizlet-run";
+    }
     child_argv[ai++] = "/usr/lib/ppsspp/PPSSPPSDL";
     child_argv[ai++] = "--fullscreen";
     child_argv[ai++] = "--pause-menu-exit";
@@ -1336,45 +1427,58 @@ int main(int argc, char **argv) {
     }
     child_argv[ai] = NULL;
 
-    char *env_vdrv = NULL;
-    char *env_adrv = NULL;
-    char *env_gc = NULL;
-    char *env_vk = NULL;
-    if (asprintf(&env_vdrv, "SDL_VIDEO_DRIVER=%s", (sdl_vdrv && sdl_vdrv[0]) ? sdl_vdrv : "kmsdrm") < 0) _exit(1);
-    if (asprintf(&env_adrv, "SDL_AUDIO_DRIVER=%s", (sdl_adrv && sdl_adrv[0]) ? sdl_adrv : "alsa") < 0) _exit(1);
-    if (asprintf(&env_vk, "VK_DRIVER_FILES=%s",
-                 (vk_drivers && vk_drivers[0])
-                     ? vk_drivers
-                     : "/data/device/runtime/1/share/vulkan/icd.d/panfrost_icd.json:"
-                       "/data/device/runtime/1/share/vulkan/icd.d/powervr_mesa_icd.json:"
-                       "/data/device/runtime/1/share/vulkan/icd.d/lvp_icd.json") < 0) _exit(1);
-
-    char *child_env[42];
+    char *child_env[64];
     int ei = 0;
     child_env[ei++] = "PATH=/usr/lib/ppsspp:/usr/bin:/bin";
     child_env[ei++] = "HOME=/save";
     child_env[ei++] = "XDG_CONFIG_HOME=/save/config";
+    child_env[ei++] = "XDG_CACHE_HOME=/save/cache";
     child_env[ei++] = "XDG_RUNTIME_DIR=/tmp";
     child_env[ei++] = "LANG=C.UTF-8";
-    child_env[ei++] = "LD_LIBRARY_PATH=/usr/lib/ppsspp/lib:/data/device/runtime/1/lib";
-    child_env[ei++] = env_vdrv;
-    child_env[ei++] = env_adrv;
-    child_env[ei++] = "ALSA_CONFIG_DIR=/data/device/runtime/1/share/alsa";
-    child_env[ei++] = "ALSA_CONFIG_PATH=/data/device/runtime/1/share/alsa/alsa.conf";
+    append_env_kv(child_env, &ei, 64, "SDL_VIDEO_DRIVER",
+                  (sdl_vdrv && sdl_vdrv[0]) ? sdl_vdrv : "kmsdrm");
+    append_env_kv(child_env, &ei, 64, "SDL_AUDIO_DRIVER",
+                  (sdl_adrv && sdl_adrv[0]) ? sdl_adrv : "alsa");
     child_env[ei++] = "PIPEWIRE_RUNTIME_DIR=/run/pipewire";
-    child_env[ei++] = "PIPEWIRE_CONFIG_DIR=/data/device/runtime/1/share/pipewire";
-    child_env[ei++] = "PIPEWIRE_MODULE_DIR=/data/device/runtime/1/lib/pipewire-0.3";
-    child_env[ei++] = "SPA_PLUGIN_DIR=/data/device/runtime/1/lib/spa-0.2";
-    child_env[ei++] = "LIBGL_DRIVERS_PATH=/data/device/runtime/1/lib/dri";
-    child_env[ei++] = "GBM_BACKENDS_PATH=/data/device/runtime/1/lib/gbm";
-    child_env[ei++] = "__EGL_VENDOR_LIBRARY_DIRS=/data/device/runtime/1/share/glvnd/egl_vendor.d";
-    child_env[ei++] = env_vk;
-    child_env[ei++] = "GIZLET_FONT_DIR=/data/device/runtime/1/share/fonts";
     child_env[ei++] = "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt";
-    if (sdl_gc && sdl_gc[0]) {
-        if (asprintf(&env_gc, "SDL_GAMECONTROLLERCONFIG=%s", sdl_gc) < 0) _exit(1);
-        child_env[ei++] = env_gc;
+    if (use_gizlet_run) {
+        /* gizlet-run prepends Runtime 1's drivers/g31/lib:lib (or lib) ahead of
+           caller LD_LIBRARY_PATH and populates all Runtime 1 GPU/audio/font vars. */
+        child_env[ei++] = "LD_LIBRARY_PATH=/usr/lib/ppsspp/lib";
+        append_env_kv(child_env, &ei, 64, "GIZLET_GPU_DRIVER", gpu_driver);
+        append_env_kv(child_env, &ei, 64, "LIBGL_ALWAYS_SOFTWARE", gl_sw);
+        append_env_kv(child_env, &ei, 64, "VK_DRIVER_FILES", vk_drivers);
+        append_env_kv(child_env, &ei, 64, "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER", pan_vk);
+        append_env_kv(child_env, &ei, 64, "PVR_I_WANT_A_BROKEN_VULKAN_DRIVER", pvr_vk);
+        append_env_kv(child_env, &ei, 64, "G31_RENDER_NODE", g31_node);
+        append_env_kv(child_env, &ei, 64, "G31_DIAGNOSTIC", g31_diag);
+        append_env_kv(child_env, &ei, 64, "mesa_glthread", mesa_glthread);
+    } else {
+        /* Fallback when a minimal Runtime 1 test fixture omits bin/gizlet-run. */
+        child_env[ei++] = "LD_LIBRARY_PATH=/usr/lib/ppsspp/lib:/data/device/runtime/1/lib";
+        child_env[ei++] = "ALSA_CONFIG_DIR=/data/device/runtime/1/share/alsa";
+        child_env[ei++] = "ALSA_CONFIG_PATH=/data/device/runtime/1/share/alsa/alsa.conf";
+        child_env[ei++] = "PIPEWIRE_CONFIG_DIR=/data/device/runtime/1/share/pipewire";
+        child_env[ei++] = "PIPEWIRE_MODULE_DIR=/data/device/runtime/1/lib/pipewire-0.3";
+        child_env[ei++] = "SPA_PLUGIN_DIR=/data/device/runtime/1/lib/spa-0.2";
+        child_env[ei++] = "LIBGL_DRIVERS_PATH=/data/device/runtime/1/lib/dri";
+        child_env[ei++] = "GBM_BACKENDS_PATH=/data/device/runtime/1/lib/gbm";
+        child_env[ei++] = "__EGL_VENDOR_LIBRARY_DIRS=/data/device/runtime/1/share/glvnd/egl_vendor.d";
+        append_env_kv(child_env, &ei, 64, "VK_DRIVER_FILES",
+                      (vk_drivers && vk_drivers[0])
+                          ? vk_drivers
+                          : "/data/device/runtime/1/share/vulkan/icd.d/panfrost_icd.json:"
+                            "/data/device/runtime/1/share/vulkan/icd.d/powervr_mesa_icd.json:"
+                            "/data/device/runtime/1/share/vulkan/icd.d/lvp_icd.json");
+        child_env[ei++] = "GIZLET_FONT_DIR=/data/device/runtime/1/share/fonts";
+        append_env_kv(child_env, &ei, 64, "LIBGL_ALWAYS_SOFTWARE", gl_sw);
+        append_env_kv(child_env, &ei, 64, "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER", pan_vk);
+        append_env_kv(child_env, &ei, 64, "PVR_I_WANT_A_BROKEN_VULKAN_DRIVER", pvr_vk);
+        append_env_kv(child_env, &ei, 64, "G31_RENDER_NODE", g31_node);
+        append_env_kv(child_env, &ei, 64, "G31_DIAGNOSTIC", g31_diag);
+        append_env_kv(child_env, &ei, 64, "mesa_glthread", mesa_glthread);
     }
+    append_env_kv(child_env, &ei, 64, "SDL_GAMECONTROLLERCONFIG", sdl_gc);
     child_env[ei] = NULL;
 
     if (dry_run_env && strcmp(dry_run_env, "1") == 0) {
@@ -1393,8 +1497,10 @@ int main(int argc, char **argv) {
     if (dry_run_env && strcmp(dry_run_env, "env") == 0) {
         struct stat pw_st;
         struct stat sock_st;
+        struct stat gd_st;
         int pw_dir = (stat("/run/pipewire", &pw_st) == 0 && S_ISDIR(pw_st.st_mode)) ? 1 : 0;
         int pw_sock = (stat("/run/pipewire/pipewire-0", &sock_st) == 0 && S_ISSOCK(sock_st.st_mode)) ? 1 : 0;
+        int gpu_latch = (lstat("/run/gizlet/gpu-driver", &gd_st) == 0 && S_ISREG(gd_st.st_mode)) ? 1 : 0;
         int pw_ro_flags = 0;
         if (pw_dir) {
             struct statvfs psv;
@@ -1406,7 +1512,8 @@ int main(int argc, char **argv) {
                 pw_ro_flags = 1;
             }
         }
-        printf("PW_DIR=%d\nPW_SOCK=%d\nPW_RO_FLAGS=%d\n", pw_dir, pw_sock, pw_ro_flags);
+        printf("EXEC=%s\nGPU_DRIVER_LATCH=%d\nPW_DIR=%d\nPW_SOCK=%d\nPW_RO_FLAGS=%d\n",
+               exec_path, gpu_latch, pw_dir, pw_sock, pw_ro_flags);
         gid_t supp[64];
         int ng = getgroups(64, supp);
         printf("GROUPS=");
@@ -1433,7 +1540,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    execve("/usr/lib/ppsspp/PPSSPPSDL", child_argv, child_env);
-    perror("launch: execve PPSSPPSDL");
+    execve(exec_path, child_argv, child_env);
+    perror(use_gizlet_run ? "launch: execve gizlet-run" : "launch: execve PPSSPPSDL");
     _exit(127);
 }
