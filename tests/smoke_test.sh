@@ -37,6 +37,7 @@ for req in \
     "$RT/usr/lib/ppsspp/assets/lang/zh_CN.ini" \
     "$RT/usr/lib/ppsspp/lib/libSDL3.so.0" \
     "$RT/usr/share/gizlet-ppsspp/profiles/default.ini" \
+    "$RT/usr/share/gizlet-ppsspp/profiles/allwinner,sun50i-h700.ini" \
     "$RT/usr/share/gizlet-ppsspp/profiles/rockchip,rk3326.ini" \
     "$RT/usr/share/gizlet-ppsspp/profiles/rockchip,px30.ini" \
     "$RT/usr/share/doc/ppsspp/copyright" \
@@ -401,7 +402,12 @@ rm -rf "$USER_SAVE" "$SPACE_GAME"
 mkdir -p "$USER_SAVE" "$SPACE_GAME"
 NOATIME_CLEANUP=0
 CREATED_PW_DIR=0
+CREATED_GPU_LATCH=0
 cleanup_space_mount() {
+    if [ "$CREATED_GPU_LATCH" -eq 1 ]; then
+        rm -f /run/gizlet/gpu-driver 2>/dev/null || true
+        CREATED_GPU_LATCH=0
+    fi
     if [ "$CREATED_PW_DIR" -eq 1 ]; then
         rm -rf /run/pipewire 2>/dev/null || true
         CREATED_PW_DIR=0
@@ -700,6 +706,132 @@ printf '%s\n' "$vk_override_out" | grep -Fxq 'ENV VK_DRIVER_FILES=/custom/icd.js
     exit 1
 }
 echo "PASS: VK_DRIVER_FILES default and caller override"
+
+# Verify H700 profile selection (allwinner,sun50i-h700.ini).
+H700_SAVE=/tmp/fake-save-h700
+rm -rf "$H700_SAVE"
+mkdir -p "$H700_SAVE"
+h700_out=$(PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="anbernic,rg35xx-pro:allwinner,sun50i-h700" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$H700_SAVE")
+printf '%s\n' "$h700_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso ld_ok=1 rt1_ok=1 game_ro=1 profile=allwinner,sun50i-h700.ini' || {
+    echo "FAIL: unexpected H700 dry-run output: $h700_out" >&2
+    exit 1
+}
+[ "$(cat "$H700_SAVE/PSP/SYSTEM/.gizlet-profile")" = "allwinner,sun50i-h700.ini:2" ] || {
+    echo "FAIL: unexpected H700 .gizlet-profile stamp" >&2
+    exit 1
+}
+echo "PASS: H700 profile selection (allwinner,sun50i-h700.ini:2)"
+
+# Verify Runtime 1 gizlet-run handoff (single source of truth for GPU/EGL/Vulkan/audio)
+# using a dynamically-linked probe binary installed at MOCK_RT1/bin/gizlet-run.
+MOCK_RT1_RUN=/tmp/mock-rt1-gizlet-run
+rm -rf "$MOCK_RT1_RUN"
+cp -a "$MOCK_RT1" "$MOCK_RT1_RUN"
+mkdir -p "$MOCK_RT1_RUN/bin"
+cat <<'EOF' > /tmp/mock_gizlet_run.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+extern char **environ;
+int main(int argc, char **argv) {
+    char cwd[512] = "";
+    if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
+    printf("GIZLET_RUN_CWD=%s\n", cwd);
+    printf("GIZLET_RUN_ARGC=%d\n", argc);
+    for (int i = 0; i < argc; i++) {
+        printf("ARGV[%d]=%s\n", i, argv[i]);
+    }
+    FILE *f = fopen("/run/gizlet/gpu-driver", "r");
+    if (f) {
+        char buf[64] = "";
+        if (fgets(buf, sizeof(buf), f)) {
+            printf("LATCH=%s", buf);
+        }
+        fclose(f);
+    } else {
+        printf("LATCH=none\n");
+    }
+    for (char **e = environ; *e; e++) {
+        printf("ENV %s\n", *e);
+    }
+    return 0;
+}
+EOF
+gcc -O2 -Wall -Wextra -Werror /tmp/mock_gizlet_run.c -o "$MOCK_RT1_RUN/bin/gizlet-run"
+chmod 0755 "$MOCK_RT1_RUN/bin/gizlet-run"
+
+if [ ! -e /run/gizlet/gpu-driver ] && mkdir -p /run/gizlet 2>/dev/null; then
+    printf 'g31\n' > /run/gizlet/gpu-driver
+    chmod 0644 /run/gizlet/gpu-driver
+    CREATED_GPU_LATCH=1
+fi
+gr_save=/tmp/fake-save-gizlet-run
+rm -rf "$gr_save"
+mkdir -p "$gr_save"
+gr_out=$(PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1_RUN" \
+    GIZLET_GPU_DRIVER=g31 \
+    PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
+    PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
+    G31_RENDER_NODE=/dev/dri/renderD129 \
+    G31_DIAGNOSTIC=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$gr_save")
+if [ "$CREATED_GPU_LATCH" -eq 1 ]; then
+    rm -f /run/gizlet/gpu-driver
+    CREATED_GPU_LATCH=0
+fi
+for expected_line in \
+    'GIZLET_RUN_CWD=/usr/lib/ppsspp' \
+    'ARGV[0]=/data/device/runtime/1/bin/gizlet-run' \
+    'ARGV[1]=/usr/lib/ppsspp/PPSSPPSDL' \
+    'ARGV[2]=--fullscreen' \
+    'ARGV[3]=--pause-menu-exit' \
+    'ARGV[4]=--memstick=/save' \
+    'ARGV[5]=/game/test.iso' \
+    'ENV LD_LIBRARY_PATH=/usr/lib/ppsspp/lib' \
+    'ENV XDG_CACHE_HOME=/save/cache' \
+    'ENV GIZLET_GPU_DRIVER=g31' \
+    'ENV PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1' \
+    'ENV PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1' \
+    'ENV G31_RENDER_NODE=/dev/dri/renderD129' \
+    'ENV G31_DIAGNOSTIC=1'
+do
+    printf '%s\n' "$gr_out" | grep -Fxq "$expected_line" || {
+        echo "FAIL: gizlet-run handoff missing '$expected_line':" >&2
+        printf '%s\n' "$gr_out" >&2
+        exit 1
+    }
+done
+if [ "$CREATED_GPU_LATCH" -eq 1 ]; then
+    printf '%s\n' "$gr_out" | grep -Fxq 'LATCH=g31' || {
+        echo "FAIL: /run/gizlet/gpu-driver latch not propagated to gizlet-run:" >&2
+        printf '%s\n' "$gr_out" >&2
+        exit 1
+    }
+fi
+# Ensure launch.c does NOT hardcode Mesa-only overrides that break g31 or gizlet-run.
+for forbidden_env in \
+    'ENV __EGL_VENDOR_LIBRARY_DIRS=' \
+    'ENV GBM_BACKENDS_PATH=' \
+    'ENV LIBGL_DRIVERS_PATH=' \
+    'ENV VK_DRIVER_FILES='
+do
+    if printf '%s\n' "$gr_out" | grep -q "^${forbidden_env}"; then
+        echo "FAIL: launch.c unexpectedly hardcoded '${forbidden_env}' when delegating to gizlet-run:" >&2
+        printf '%s\n' "$gr_out" >&2
+        exit 1
+    fi
+done
+echo "PASS: Runtime 1 bin/gizlet-run handoff, GPU latch propagation, and env forwarding"
 
 # Also verify path-traversal rejection and missing arg errors.
 if "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=../etc/passwd --save="$FAKE_SAVE" 2>/dev/null; then

@@ -567,6 +567,31 @@ int main(void) {
     assert(strcmp(vcontent, "SAFE_SENTINEL") == 0);
     free(vcontent);
 
+    /* 10g. H700 DT compatible matches allwinner,sun50i-h700.ini and migrates untouched defaults. */
+    snprintf(pfile, sizeof(pfile), "%s/allwinner,sun50i-h700.ini", prof_dir);
+    pf = fopen(pfile, "wb");
+    assert(pf != NULL);
+    fputs("[GizletProfile]\nRevision = 2\n\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\n"
+          "InternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\n"
+          "BloomHack = 2\nDepthRasterMode = 1\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
+    assert(fclose(pf) == 0);
+    char save_h700[512];
+    snprintf(save_h700, sizeof(save_h700), "%s/save_h700", dir);
+    assert(mkdir(save_h700, 0755) == 0);
+    const char dt_h700[] = "anbernic,rg35xx-pro\0allwinner,sun50i-h700\0";
+    assert(ppsspp_apply_save_config_with_profiles(save_h700, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_h700, sizeof(dt_h700),
+                                                  matched, sizeof(matched)) == 0);
+    assert(strcmp(matched, "allwinner,sun50i-h700.ini") == 0);
+    char h700_ini_path[640];
+    snprintf(h700_ini_path, sizeof(h700_ini_path), "%s/PSP/SYSTEM/ppsspp.ini", save_h700);
+    char *h700_ini = read_entire_file(h700_ini_path);
+    assert_contains(h700_ini, "GraphicsBackend = 0 (OPENGL)\n");
+    assert_contains(h700_ini, "DepthRasterMode = 1\n");
+    assert_contains(h700_ini, "FrameSkip = 1\n");
+    assert_contains(h700_ini, "AutoFrameSkip = True\n");
+    free(h700_ini);
+
     /* Cleanup temp directory */
     char cmd[600];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);

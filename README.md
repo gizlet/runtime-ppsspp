@@ -46,7 +46,9 @@ The build and the smoke test reject any library Runtime 1 already provides; the 
 
 ## Upstream patches
 
-The build applies these patches onto pinned PPSSPP `v2.0` (`patches/`):
+The build applies `patches/sdl3_kmsdrm_opaque_scanout.patch` onto pinned SDL3 `3.4.22` (aligning `KMSDRM_FBFromBO()` with upstream SDL2 PR #16928 so primary-plane scanout registers alpha-bearing GBM BOs with their matching opaque fourcc such as `XRGB8888`, preventing black screens on display controllers like Allwinner H700 DE33 that blend `ARGB8888` primary planes by pixel alpha).
+
+It also applies these patches onto pinned PPSSPP `v2.0` (`patches/`):
 
 - Use the Gizlet Sans fonts from `GIZLET_FONT_DIR` (Runtime 1) as text fallbacks, and map the controller Guide button to nothing so Fn stays with Gizlet OS.
 - Enable Vulkan direct-to-display on SDL3 KMSDRM via `VK_KHR_display` and `VK_EXT_acquire_drm_display` (`patches/vulkan_display_kmsdrm.patch`), using `dlopen` for `libvulkan.so.1` and Runtime 1 ICDs via `VK_DRIVER_FILES` with zero `libvulkan`/`libdrm` `DT_NEEDED`.
@@ -61,9 +63,9 @@ The build applies these patches onto pinned PPSSPP `v2.0` (`patches/`):
 
 ## Per-SoC default profiles
 
-`runtime.sqfs` ships PPSSPP default profiles under `/usr/share/gizlet-ppsspp/profiles/` (`default.ini`, `rockchip,rk3326.ini`, `rockchip,px30.ini`). At launch, `bin/launch` reads the host Device Tree `compatible` list (`/sys/firmware/devicetree/base/compatible`, ordered most-specific board to SoC; `GIZLET_PPSSPP_COMPATIBLE` overrides it for testing), selects the first matching `<compatible>.ini` or falls back to `default.ini`, and applies its keys to `/save/PSP/SYSTEM/ppsspp.ini`.
+`runtime.sqfs` ships PPSSPP default profiles under `/usr/share/gizlet-ppsspp/profiles/` (`default.ini`, `allwinner,sun50i-h700.ini`, `rockchip,rk3326.ini`, `rockchip,px30.ini`). At launch, `bin/launch` reads the host Device Tree `compatible` list (`/sys/firmware/devicetree/base/compatible`, ordered most-specific board to SoC; `GIZLET_PPSSPP_COMPATIBLE` overrides it for testing), selects the first matching `<compatible>.ini` or falls back to `default.ini`, and applies its keys to `/save/PSP/SYSTEM/ppsspp.ini`.
 
-For RK3326 / PX30 (Cortex-A35 + Mali-G31 Panfrost), the profile seeds `AnisotropyLevel = 0`, `VerticalSync = False`, `BloomHack = 2`, `DepthRasterMode = 1`, `FrameSkip = 1` and `AutoFrameSkip = True` alongside `GraphicsBackend = 0 (OPENGL)` and `InternalResolution = 1`. `default.ini` sets only the backend and resolution.
+For Allwinner H700 (Cortex-A53 + Mali-G31 MP2) and RK3326 / PX30 (Cortex-A35 + Mali-G31 Panfrost), the profile seeds `AnisotropyLevel = 0`, `VerticalSync = False`, `BloomHack = 2`, `DepthRasterMode = 1`, `FrameSkip = 1` and `AutoFrameSkip = True` alongside `GraphicsBackend = 0 (OPENGL)` and `InternalResolution = 1`. `default.ini` sets only the backend and resolution.
 
 ### One-time profile migration
 
