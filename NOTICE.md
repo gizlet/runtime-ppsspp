@@ -17,14 +17,13 @@ and Debian source package versions) is published alongside each release as
 - Full license text and FFmpeg notice are included in upstream source archive
   (`LICENSE.TXT`, `ext/ffmpeg/COPYING.LGPLv2.1`).
 
-### SDL3 (`3.4.22`) & SDL3_ttf (`3.2.2`)
+### SDL3 (`3.4.22`) ABI Headers & Static SDL3_ttf (`3.2.2`)
 - Upstream: <https://github.com/libsdl-org/SDL> (`release-3.4.22`) and
   <https://github.com/libsdl-org/SDL_ttf> (`release-3.2.2`)
 - License: `Zlib`
-- Patched with `patches/sdl3_kmsdrm_opaque_scanout.patch` so KMSDRM primary-plane
-  scanout registers opaque DRM fourccs (e.g. `XRGB8888`) for alpha-bearing GBM BOs.
-- Configured for KMSDRM, OpenGL/OpenGL ES, Vulkan (`dlopen` loader only, no `DT_NEEDED`),
-  ALSA, and evdev/udev (with X11, Wayland, PulseAudio, JACK, and PipeWire disabled).
+- `libSDL3.so.0` is supplied at run time by Gizlet OS Runtime 1 (never bundled
+  in `runtime.sqfs`); SDL3 `3.4.22` is used only at build time for ABI headers
+  and linking, while `libSDL3_ttf.a` is linked statically into `PPSSPPSDL`.
 
 ### Gizlet Runtime Launcher (`bin/launch`)
 - Repository: <https://github.com/gizlet/runtime-ppsspp>

@@ -80,7 +80,7 @@ def main() -> None:
         )
 
     sections.append(
-        "## SDL3 3.4.22 License\n\n```text\n"
+        "## SDL3 3.4.22 License (build-time ABI headers; `libSDL3.so.0` supplied by Gizlet OS Runtime 1)\n\n```text\n"
         + _read_tar_member(args.sdl3_tar, "usr/share/doc/sdl3/copyright")
         + "\n```"
     )

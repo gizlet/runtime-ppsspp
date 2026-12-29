@@ -1442,9 +1442,8 @@ int main(int argc, char **argv) {
     child_env[ei++] = "PIPEWIRE_RUNTIME_DIR=/run/pipewire";
     child_env[ei++] = "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt";
     if (use_gizlet_run) {
-        /* gizlet-run prepends Runtime 1's drivers/g31/lib:lib (or lib) ahead of
-           caller LD_LIBRARY_PATH and populates all Runtime 1 GPU/audio/font vars. */
-        child_env[ei++] = "LD_LIBRARY_PATH=/usr/lib/ppsspp/lib";
+        /* gizlet-run populates all Runtime 1 library, GPU, audio, and font vars
+           (including libSDL3.so.0 in Runtime 1's lib/). */
         append_env_kv(child_env, &ei, 64, "GIZLET_GPU_DRIVER", gpu_driver);
         append_env_kv(child_env, &ei, 64, "LIBGL_ALWAYS_SOFTWARE", gl_sw);
         append_env_kv(child_env, &ei, 64, "VK_DRIVER_FILES", vk_drivers);
@@ -1455,7 +1454,7 @@ int main(int argc, char **argv) {
         append_env_kv(child_env, &ei, 64, "mesa_glthread", mesa_glthread);
     } else {
         /* Fallback when a minimal Runtime 1 test fixture omits bin/gizlet-run. */
-        child_env[ei++] = "LD_LIBRARY_PATH=/usr/lib/ppsspp/lib:/data/device/runtime/1/lib";
+        child_env[ei++] = "LD_LIBRARY_PATH=/data/device/runtime/1/lib";
         child_env[ei++] = "ALSA_CONFIG_DIR=/data/device/runtime/1/share/alsa";
         child_env[ei++] = "ALSA_CONFIG_PATH=/data/device/runtime/1/share/alsa/alsa.conf";
         child_env[ei++] = "PIPEWIRE_CONFIG_DIR=/data/device/runtime/1/share/pipewire";

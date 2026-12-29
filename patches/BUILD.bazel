@@ -15,5 +15,4 @@ exports_files([
     "reinterpret_skip_copy_back.patch",
     "self_texture_share_copy.patch",
     "vulkan_disable_msaa_no_rp2.patch",
-    "sdl3_kmsdrm_opaque_scanout.patch",
 ])

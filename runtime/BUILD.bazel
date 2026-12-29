@@ -29,9 +29,6 @@ forky_sysroot(
 sdl3_bundle(
     name = "sdl3",
     out = "sdl3-install.tar",
-    patches = [
-        "//patches:sdl3_kmsdrm_opaque_scanout.patch",
-    ],
     sdl3_src = "@sdl3_src//file",
     sdl3_ttf_src = "@sdl3_ttf_src//file",
     sysroot = ":forky_sysroot",

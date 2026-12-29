@@ -5,7 +5,8 @@ RUNTIME_SQFS=$1
 HEADLESS_BIN=$2
 ASSETS_TAR=$3
 TESTS_TAR=$4
-CFG_TEST_BIN=${5:-}
+SDL3_TAR=$5
+CFG_TEST_BIN=${6:-}
 
 echo "=== [1/4] Inspect runtime.sqfs contents and verify zero duplicate system libs ==="
 RT=/tmp/smoke-rt
@@ -20,7 +21,7 @@ forbidden=$(find "$RT" \( \
     -name 'libEGL*.so*' -o -name 'libGLES*.so*' -o -name 'libGL*.so*' -o \
     -name 'libvulkan*.so*' -o \
     -name 'libgbm*.so*' -o -name 'libdrm*.so*' -o -path '*/lib/dri/*' -o -path '*/lib/*/dri/*' -o \
-    -name 'libasound*.so*' -o -name 'libSDL2*.so*' -o -name 'libudev*.so*' -o \
+    -name 'libasound*.so*' -o -name 'libSDL2*.so*' -o -name 'libSDL3*.so*' -o -name 'libudev*.so*' -o \
     -name 'libz.so*' -o -name 'libzstd*.so*' \
 \))
 if [ -n "$forbidden" ]; then
@@ -35,13 +36,11 @@ for req in \
     "$RT/usr/lib/ppsspp/assets/ppge_atlas.zim" \
     "$RT/usr/lib/ppsspp/assets/flash0/font/ltn0.pgf" \
     "$RT/usr/lib/ppsspp/assets/lang/zh_CN.ini" \
-    "$RT/usr/lib/ppsspp/lib/libSDL3.so.0" \
     "$RT/usr/share/gizlet-ppsspp/profiles/default.ini" \
     "$RT/usr/share/gizlet-ppsspp/profiles/allwinner,sun50i-h700.ini" \
     "$RT/usr/share/gizlet-ppsspp/profiles/rockchip,rk3326.ini" \
     "$RT/usr/share/gizlet-ppsspp/profiles/rockchip,px30.ini" \
     "$RT/usr/share/doc/ppsspp/copyright" \
-    "$RT/usr/share/doc/sdl3/copyright" \
     "$RT/usr/share/doc/sdl3-ttf/copyright"
 do
     [ -e "$req" ] || { echo "FAIL: missing $req in runtime.sqfs" >&2; exit 1; }
@@ -54,7 +53,7 @@ if readelf -l "$RT/bin/launch" | grep -q INTERP; then
 fi
 [ -x "$RT/bin/launch" ] || { echo "FAIL: bin/launch is not executable" >&2; exit 1; }
 
-for bin in "$RT/usr/lib/ppsspp/PPSSPPSDL" "$RT/usr/lib/ppsspp/lib/libSDL3.so.0" "$HEADLESS_BIN"; do
+for bin in "$RT/usr/lib/ppsspp/PPSSPPSDL" "$HEADLESS_BIN"; do
     needed=$(readelf -d "$(readlink -f "$bin")" | grep '(NEEDED)' || true)
     if printf '%s\n' "$needed" | grep -qE 'libX11|libwayland|libpulse|libpipewire|libjack|libvulkan|libcurl|libharfbuzz|libfontconfig|libSDL2'; then
         echo "FAIL: unwanted NEEDED library in $bin:" >&2
@@ -64,13 +63,14 @@ for bin in "$RT/usr/lib/ppsspp/PPSSPPSDL" "$RT/usr/lib/ppsspp/lib/libSDL3.so.0" 
 done
 echo "PASS: runtime.sqfs layout & zero-duplicate-libs checks"
 
-echo "=== [2/4] Verify dynamic linking against Runtime 1 + /usr/lib/ppsspp/lib ==="
+echo "=== [2/4] Verify dynamic linking strictly against Runtime 1 ==="
 MOCK_RT1=/tmp/mock-rt1
-rm -rf "$MOCK_RT1"
-mkdir -p "$MOCK_RT1/lib" "$MOCK_RT1/share/alsa" "$MOCK_RT1/share/fonts" "$MOCK_RT1/lib/dri" "$MOCK_RT1/lib/gbm" "$MOCK_RT1/share/glvnd/egl_vendor.d"
+MOCK_SDL3_STAGE=/tmp/mock-sdl3-stage
+rm -rf "$MOCK_RT1" "$MOCK_SDL3_STAGE"
+mkdir -p "$MOCK_RT1/lib" "$MOCK_RT1/share/alsa" "$MOCK_RT1/share/fonts" "$MOCK_RT1/lib/dri" "$MOCK_RT1/lib/gbm" "$MOCK_RT1/share/glvnd/egl_vendor.d" "$MOCK_SDL3_STAGE"
 : > "$MOCK_RT1/share/alsa/alsa.conf"
 
-# Populate exact Runtime 1 core libraries (from forky sysroot, excluding SDL3).
+# Populate exact Runtime 1 core libraries (forky sysroot + Runtime 1 libSDL3.so.0).
 rt1_libs=(
     ld-linux-aarch64.so.1
     libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1
@@ -89,16 +89,20 @@ for lib in "${rt1_libs[@]}"; do
     done
     [ -e "$MOCK_RT1/lib/$lib" ] || { echo "FAIL: sysroot missing $lib for Runtime 1 mock" >&2; exit 1; }
 done
+tar -xf "$SDL3_TAR" -C "$MOCK_SDL3_STAGE"
+cp -L "$MOCK_SDL3_STAGE/usr/lib/aarch64-linux-gnu/libSDL3.so.0" "$MOCK_RT1/lib/libSDL3.so.0"
+rm -rf "$MOCK_SDL3_STAGE"
 
-for bin in "$RT/usr/lib/ppsspp/PPSSPPSDL" "$(readlink -f "$RT/usr/lib/ppsspp/lib/libSDL3.so.0")" "$HEADLESS_BIN"; do
+for bin in "$RT/usr/lib/ppsspp/PPSSPPSDL" "$HEADLESS_BIN"; do
     out=$("$MOCK_RT1/lib/ld-linux-aarch64.so.1" \
         --inhibit-cache \
-        --library-path "$RT/usr/lib/ppsspp/lib:$MOCK_RT1/lib" \
+        --library-path "$MOCK_RT1/lib" \
         --list "$bin")
     if [ "$bin" = "$RT/usr/lib/ppsspp/PPSSPPSDL" ]; then
-        for lib in libfreetype.so.6 libpng16.so.16; do
+        for lib in libSDL3.so.0 libfreetype.so.6 libpng16.so.16; do
             grep -Fq "$lib => $MOCK_RT1/lib/$lib " <<< "$out" || {
                 echo "FAIL: $bin did not resolve $lib from Runtime 1" >&2
+                printf '%s\n' "$out" >&2
                 exit 1
             }
         done
@@ -109,7 +113,7 @@ for bin in "$RT/usr/lib/ppsspp/PPSSPPSDL" "$(readlink -f "$RT/usr/lib/ppsspp/lib
         exit 1
     fi
 done
-echo "PASS: all dynamic dependencies resolve strictly from Runtime 1 + /usr/lib/ppsspp/lib"
+echo "PASS: all dynamic dependencies resolve strictly from Runtime 1"
 
 echo "=== [3/4] Run pspautotests (JIT & IR) under QEMU Cortex-A35 ==="
 HL_WORK=/tmp/smoke-headless
@@ -122,10 +126,10 @@ tar -xf "$ASSETS_TAR" -C "$HL_WORK"
 tar -xf "$TESTS_TAR" -C "$TESTS_DIR"
 
 export HOME=/tmp/smoke-home XDG_CONFIG_HOME=/tmp/smoke-home/.config
-export LD_LIBRARY_PATH="$RT/usr/lib/ppsspp/lib"
+export LD_LIBRARY_PATH="$MOCK_RT1/lib"
 for mode in --cpu=jit --cpu=ir; do
     for t in cpu/cpu_alu/cpu_alu cpu/fpu/fpu cpu/lsu/lsu; do
-        qemu-aarch64 -cpu cortex-a35 -E LD_LIBRARY_PATH="$RT/usr/lib/ppsspp/lib" "$HL_WORK/PPSSPPHeadless" \
+        qemu-aarch64 -cpu cortex-a35 -E LD_LIBRARY_PATH="$MOCK_RT1/lib" "$HL_WORK/PPSSPPHeadless" \
             "$mode" --root "$TESTS_DIR/" --compare --timeout=120 --graphics=null \
             "$TESTS_DIR/tests/$t.prx" > /tmp/hl.log 2>&1 || {
                 cat /tmp/hl.log >&2
@@ -799,7 +803,6 @@ for expected_line in \
     'ARGV[3]=--pause-menu-exit' \
     'ARGV[4]=--memstick=/save' \
     'ARGV[5]=/game/test.iso' \
-    'ENV LD_LIBRARY_PATH=/usr/lib/ppsspp/lib' \
     'ENV XDG_CACHE_HOME=/save/cache' \
     'ENV GIZLET_GPU_DRIVER=g31' \
     'ENV PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1' \
@@ -822,6 +825,7 @@ if [ "$expect_gpu_latch" -eq 1 ]; then
 fi
 # Ensure launch.c does NOT hardcode Mesa-only overrides that break g31 or gizlet-run.
 for forbidden_env in \
+    'ENV LD_LIBRARY_PATH=' \
     'ENV __EGL_VENDOR_LIBRARY_DIRS=' \
     'ENV GBM_BACKENDS_PATH=' \
     'ENV LIBGL_DRIVERS_PATH=' \
