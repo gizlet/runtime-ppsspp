@@ -1,0 +1,1482 @@
+# Mount a copy-on-write OverlayFileSystem on read-only host0: directories
+# (storing writes in <memstick>/PSP/HOST0 with plain .wh.* whiteouts) so
+# directory-based PSP homebrews can write saves/configs while /game stays ro.
+diff --git a/Core/CMakeLists.txt b/Core/CMakeLists.txt
+index 9e663f0..82e412c 100644
+--- a/Core/CMakeLists.txt
++++ b/Core/CMakeLists.txt
+@@ -367,6 +367,8 @@ add_library(Core STATIC
+ 	FileSystems/ISOFileSystem.h
+ 	FileSystems/MetaFileSystem.cpp
+ 	FileSystems/MetaFileSystem.h
++	FileSystems/OverlayFileSystem.cpp
++	FileSystems/OverlayFileSystem.h
+ 	FileSystems/VirtualDiscFileSystem.cpp
+ 	FileSystems/VirtualDiscFileSystem.h
+ 	Font/PGF.cpp
+diff --git a/Core/FileSystems/OverlayFileSystem.cpp b/Core/FileSystems/OverlayFileSystem.cpp
+new file mode 100644
+index 0000000..2be3604
+--- /dev/null
++++ b/Core/FileSystems/OverlayFileSystem.cpp
+@@ -0,0 +1,1259 @@
++// Copyright (c) 2026- PPSSPP Project / Gizlet OS Contributors.
++
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, version 2.0 or later versions.
++
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License 2.0 for more details.
++
++// A copy of the GPL 2.0 should have been included with the program.
++// If not, see http://www.gnu.org/licenses/
++
++#include "ppsspp_config.h"
++
++#include <algorithm>
++#include <cctype>
++#include <ctime>
++#include <limits>
++#include <unordered_set>
++
++#include "Common/File/DiskFree.h"
++#include "Common/File/FileUtil.h"
++#include "Common/Log.h"
++#include "Common/Serialize/SerializeFuncs.h"
++#include "Common/Serialize/Serializer.h"
++#include "Common/StringUtils.h"
++#include "Core/CoreTiming.h"
++#include "Core/ELF/ParamSFO.h"
++#include "Core/FileSystems/OverlayFileSystem.h"
++#include "Core/HW/MemoryStick.h"
++#include "Core/Replay.h"
++#include "Core/System.h"
++
++namespace {
++
++constexpr const char *kWhiteoutPrefix = ".wh.";
++constexpr size_t kWhiteoutPrefixLen = 4;
++constexpr const char *kOpaqueMarker = ".wh..wh..opq";
++constexpr int kMaxCopyDepth = 64;
++
++std::string AsciiLower(std::string_view s) {
++	std::string out;
++	out.reserve(s.size());
++	for (unsigned char c : s) {
++		out.push_back((char)std::tolower(c));
++	}
++	return out;
++}
++
++bool IsWhiteoutName(std::string_view name) {
++	return startsWithNoCase(name, kWhiteoutPrefix);
++}
++
++std::string JoinRel(const std::string &parent, const std::string &leaf) {
++	if (parent.empty()) {
++		return leaf;
++	}
++	if (leaf.empty()) {
++		return parent;
++	}
++	return parent + "/" + leaf;
++}
++
++Path PathInRoot(const Path &root, const std::string &rel) {
++	if (rel.empty()) {
++		return root;
++	}
++	return root / rel;
++}
++
++u32 PspAccessBits(bool isDirectory, bool isWritable) {
++	if (isDirectory) {
++		return 0777;
++	}
++	return isWritable ? 0664 : 0444;
++}
++
++std::string SimulateVFATBug(std::string filename) {
++	static const char *const FAT_UPPER_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&'(){}-_`~";
++	static const char *const FAT_LOWER_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789!@#$%^&'(){}-_`~";
++	static const char *const LOWER_CHARS = "abcdefghijklmnopqrstuvwxyz";
++
++	if (filename.find_first_of(LOWER_CHARS) == std::string::npos) {
++		return filename;
++	}
++
++	bool apply_hack = false;
++	size_t dot_pos = filename.find('.');
++	if (dot_pos == std::string::npos && filename.length() <= 8) {
++		if (filename.find_first_not_of(FAT_LOWER_CHARS) == std::string::npos) {
++			apply_hack = true;
++		}
++	} else if (dot_pos != std::string::npos) {
++		std::string base = filename.substr(0, dot_pos);
++		std::string ext = filename.substr(dot_pos + 1);
++		if (base.length() <= 8 && ext.length() <= 3) {
++			bool base_ok = base.find_first_not_of(FAT_LOWER_CHARS) == std::string::npos ||
++				base.find_first_not_of(FAT_UPPER_CHARS) == std::string::npos;
++			bool ext_ok = ext.find_first_not_of(FAT_LOWER_CHARS) == std::string::npos ||
++				ext.find_first_not_of(FAT_UPPER_CHARS) == std::string::npos;
++			apply_hack = base_ok && ext_ok;
++		}
++	}
++
++	if (apply_hack) {
++		std::transform(filename.begin(), filename.end(), filename.begin(), [](unsigned char c) {
++			return (char)std::toupper(c);
++		});
++	}
++	return filename;
++}
++
++void SplitComponents(const std::string &rel, std::vector<std::string> *parts) {
++	parts->clear();
++	if (rel.empty()) {
++		return;
++	}
++	size_t start = 0;
++	while (start < rel.size()) {
++		size_t slash = rel.find('/', start);
++		if (slash == std::string::npos) {
++			parts->push_back(rel.substr(start));
++			break;
++		}
++		if (slash > start) {
++			parts->push_back(rel.substr(start, slash - start));
++		}
++		start = slash + 1;
++	}
++}
++
++std::string JoinPrefix(const std::vector<std::string> &parts, size_t count) {
++	std::string out;
++	for (size_t i = 0; i < count; ++i) {
++		if (i > 0) {
++			out.push_back('/');
++		}
++		out += parts[i];
++	}
++	return out;
++}
++
++void FillLocalTime(uint64_t epoch, tm *out) {
++	time_t t = (time_t)epoch;
++#ifdef _WIN32
++	localtime_s(out, &t);
++#else
++	localtime_r(&t, out);
++#endif
++}
++
++}  // namespace
++
++OverlayFileSystem::OverlayFileSystem(IHandleAllocator *_hAlloc, const Path &_lowerPath, const Path &_upperPath, FileSystemFlags _flags)
++	: lowerPath_(_lowerPath), upperPath_(_upperPath), hAlloc_(_hAlloc), lowerFlags_(_flags), upperFlags_(_flags) {
++	File::CreateFullPath(upperPath_);
++
++#if !PPSSPP_PLATFORM(WINDOWS)
++	if (upperPath_.Type() != PathType::CONTENT_URI) {
++		static const std::string_view mixedCase = "wJpCzSBNnZfxSgoS";
++		static const std::string_view upperCase = "WJPCZSBNNZFXSGOS";
++		if (File::CreateEmptyFile(upperPath_ / mixedCase)) {
++			if (!File::Exists(upperPath_ / upperCase)) {
++				upperFlags_ |= FileSystemFlags::CASE_SENSITIVE;
++			}
++			File::Delete(upperPath_ / mixedCase, true);
++		} else {
++			upperFlags_ |= FileSystemFlags::CASE_SENSITIVE;
++		}
++		// Never probe read-only lowerPath_ with file creation; enable FixPathCase
++		// fallback on miss so case-insensitive lookups work on both ext4/squashfs
++		// and exFAT without spurious EROFS logs.
++		lowerFlags_ |= FileSystemFlags::CASE_SENSITIVE;
++	}
++#endif
++}
++
++OverlayFileSystem::~OverlayFileSystem() {
++	CloseAll();
++}
++
++void OverlayFileSystem::CloseAll() {
++	for (auto &kv : entries_) {
++		INFO_LOG(Log::FileSystem, "OverlayFileSystem::CloseAll(): Force closing %d (%s)", (int)kv.first, kv.second.guestFilename.c_str());
++		kv.second.hFile.Close();
++	}
++	entries_.clear();
++}
++
++bool OverlayFileSystem::NormalizeGuestPath(std::string_view raw, std::string *out) {
++	out->clear();
++	std::string normalized;
++	normalized.reserve(raw.size());
++	for (char c : raw) {
++		normalized.push_back(c == '\\' ? '/' : c);
++	}
++
++	std::vector<std::string> parts;
++	size_t start = 0;
++	while (start < normalized.size()) {
++		size_t slash = normalized.find('/', start);
++		size_t end = (slash == std::string::npos) ? normalized.size() : slash;
++		if (end > start) {
++			std::string seg = normalized.substr(start, end - start);
++			if (seg == ".") {
++				// Ignore current-dir segments.
++			} else if (seg == "..") {
++				return false;
++			} else if (IsWhiteoutName(seg)) {
++				return false;
++			} else {
++				parts.push_back(std::move(seg));
++			}
++		}
++		if (slash == std::string::npos) {
++			break;
++		}
++		start = slash + 1;
++	}
++
++	*out = JoinPrefix(parts, parts.size());
++	return true;
++}
++
++void OverlayFileSystem::SplitParentAndLeaf(const std::string &rel, std::string *parent, std::string *leaf) {
++	size_t slash = rel.find_last_of('/');
++	if (slash == std::string::npos) {
++		parent->clear();
++		*leaf = rel;
++	} else {
++		*parent = rel.substr(0, slash);
++		*leaf = rel.substr(slash + 1);
++	}
++}
++
++bool OverlayFileSystem::ResolveInRoot(const Path &root, FileSystemFlags rootFlags, const std::string &rel, std::string *resolvedRel, File::FileInfo *infoOut) const {
++	File::FileInfo localInfo;
++	File::FileInfo *dstInfo = infoOut ? infoOut : &localInfo;
++
++	if (rel.empty()) {
++		if (File::GetFileInfo(root, dstInfo)) {
++			if (resolvedRel) {
++				resolvedRel->clear();
++			}
++			return true;
++		}
++		return false;
++	}
++
++	if (File::GetFileInfo(root / rel, dstInfo)) {
++		if (resolvedRel) {
++			*resolvedRel = rel;
++		}
++		return true;
++	}
++
++	if (rootFlags & FileSystemFlags::CASE_SENSITIVE) {
++		std::string fixed = rel;
++		if (FixPathCase(root, fixed, FPC_FILE_MUST_EXIST) && File::GetFileInfo(root / fixed, dstInfo)) {
++			if (resolvedRel) {
++				*resolvedRel = std::move(fixed);
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
++bool OverlayFileSystem::FindWhiteoutInUpper(const std::string &parentRel, const std::string &leaf, Path *outWhPath) const {
++	if (leaf.empty()) {
++		return false;
++	}
++	std::string uParent;
++	File::FileInfo pInfo;
++	if (!ResolveInRoot(upperPath_, upperFlags_, parentRel, &uParent, &pInfo) || !pInfo.isDirectory) {
++		return false;
++	}
++
++	const Path dirPath = PathInRoot(upperPath_, uParent);
++	const Path exact = dirPath / (std::string(kWhiteoutPrefix) + leaf);
++	if (File::Exists(exact)) {
++		if (outWhPath) {
++			*outWhPath = exact;
++		}
++		return true;
++	}
++
++	if (upperFlags_ & FileSystemFlags::CASE_SENSITIVE) {
++		std::vector<File::FileInfo> files;
++		if (File::GetFilesInDir(dirPath, &files, nullptr, File::GETFILES_GETHIDDEN)) {
++			for (const File::FileInfo &f : files) {
++				if (!f.isDirectory && IsWhiteoutName(f.name) && f.name != kOpaqueMarker &&
++					equalsNoCase(std::string_view(f.name).substr(kWhiteoutPrefixLen), leaf)) {
++					if (outWhPath) {
++						*outWhPath = f.fullName;
++					}
++					return true;
++				}
++			}
++		}
++	}
++	return false;
++}
++
++bool OverlayFileSystem::IsDirOpaqueInUpper(const std::string &dirRel) const {
++	std::string uDir;
++	File::FileInfo info;
++	if (!ResolveInRoot(upperPath_, upperFlags_, dirRel, &uDir, &info) || !info.isDirectory) {
++		return false;
++	}
++	return File::Exists(PathInRoot(upperPath_, uDir) / kOpaqueMarker);
++}
++
++bool OverlayFileSystem::IsLowerAncestorHidden(const std::string &rel) const {
++	if (rel.empty()) {
++		return false;
++	}
++	std::vector<std::string> parts;
++	SplitComponents(rel, &parts);
++	for (size_t i = 0; i < parts.size(); ++i) {
++		const std::string parent = JoinPrefix(parts, i);
++		if (IsDirOpaqueInUpper(parent)) {
++			return true;
++		}
++		if (i + 1 < parts.size()) {
++			if (FindWhiteoutInUpper(parent, parts[i], nullptr)) {
++				return true;
++			}
++			const std::string ancestor = JoinPrefix(parts, i + 1);
++			File::FileInfo uInfo;
++			if (ResolveInRoot(upperPath_, upperFlags_, ancestor, nullptr, &uInfo) && !uInfo.isDirectory) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++bool OverlayFileSystem::IsLowerHidden(const std::string &rel) const {
++	if (rel.empty()) {
++		return false;
++	}
++	if (IsLowerAncestorHidden(rel)) {
++		return true;
++	}
++	std::string parent, leaf;
++	SplitParentAndLeaf(rel, &parent, &leaf);
++	return FindWhiteoutInUpper(parent, leaf, nullptr);
++}
++
++bool OverlayFileSystem::EnsureUpperDir(const std::string &dirRel, std::string *outUpperRel) const {
++	if (dirRel.empty()) {
++		if (!File::CreateFullPath(upperPath_)) {
++			return false;
++		}
++		if (outUpperRel) {
++			outUpperRel->clear();
++		}
++		return true;
++	}
++
++	std::string existing;
++	File::FileInfo info;
++	if (ResolveInRoot(upperPath_, upperFlags_, dirRel, &existing, &info)) {
++		if (!info.isDirectory) {
++			return false;
++		}
++		if (outUpperRel) {
++			*outUpperRel = std::move(existing);
++		}
++		return true;
++	}
++
++	std::string target = dirRel;
++	if (upperFlags_ & FileSystemFlags::CASE_SENSITIVE) {
++		FixPathCase(upperPath_, target, FPC_PARTIAL_ALLOWED);
++	}
++	if (!File::CreateFullPath(upperPath_ / target)) {
++		return false;
++	}
++	if (outUpperRel) {
++		*outUpperRel = std::move(target);
++	}
++	return true;
++}
++
++bool OverlayFileSystem::EnsureUpperParentForMergedPath(const std::string &rel, std::string *outUpperParentRel) const {
++	std::string parentRel, leaf;
++	SplitParentAndLeaf(rel, &parentRel, &leaf);
++	if (parentRel.empty()) {
++		return EnsureUpperDir("", outUpperParentRel);
++	}
++
++	std::string uParent;
++	File::FileInfo uInfo;
++	if (ResolveInRoot(upperPath_, upperFlags_, parentRel, &uParent, &uInfo)) {
++		if (!uInfo.isDirectory) {
++			return false;
++		}
++		if (outUpperParentRel) {
++			*outUpperParentRel = std::move(uParent);
++		}
++		return true;
++	}
++
++	if (IsLowerHidden(parentRel)) {
++		return false;
++	}
++
++	std::string lParent;
++	File::FileInfo lInfo;
++	if (!ResolveInRoot(lowerPath_, lowerFlags_, parentRel, &lParent, &lInfo) || !lInfo.isDirectory) {
++		return false;
++	}
++
++	return EnsureUpperDir(lParent, outUpperParentRel);
++}
++
++void OverlayFileSystem::ClearWhiteoutInUpper(const std::string &parentRel, const std::string &leaf) const {
++	Path whPath;
++	while (FindWhiteoutInUpper(parentRel, leaf, &whPath)) {
++		if (!File::Delete(whPath, true)) {
++			break;
++		}
++	}
++}
++
++bool OverlayFileSystem::CreateWhiteoutInUpper(const std::string &parentRel, const std::string &leaf) const {
++	std::string uParent;
++	if (!EnsureUpperDir(parentRel, &uParent)) {
++		return false;
++	}
++	ClearWhiteoutInUpper(uParent, leaf);
++	return File::CreateEmptyFile(PathInRoot(upperPath_, uParent) / (std::string(kWhiteoutPrefix) + leaf));
++}
++
++bool OverlayFileSystem::CopyUpFile(const std::string &lowerRel, const std::string &upperParentRel, const std::string &leaf, std::string *outUpperRel) const {
++	const std::string dstRel = JoinRel(upperParentRel, leaf);
++	const Path src = lowerPath_ / lowerRel;
++	const Path dst = upperPath_ / dstRel;
++	if (!File::Copy(src, dst)) {
++		File::Delete(dst, true);
++		return false;
++	}
++	File::SetFileWritable(dst, true);
++	ClearWhiteoutInUpper(upperParentRel, leaf);
++	if (outUpperRel) {
++		*outUpperRel = dstRel;
++	}
++	return true;
++}
++
++bool OverlayFileSystem::CopyMergedDirTreeToUpper(const std::string &srcRel, const std::string &dstRel, int depth) const {
++	if (depth > kMaxCopyDepth) {
++		return false;
++	}
++
++	// Snapshot the source directory's upper/lower views BEFORE creating dstRel or
++	// marking it opaque so case-only renames of lower directories (e.g. sub -> SUB)
++	// do not prematurely hide their own lower children.
++	std::string uSrcRel, lSrcRel;
++	File::FileInfo uSrcInfo, lSrcInfo;
++	const bool inUpper = ResolveInRoot(upperPath_, upperFlags_, srcRel, &uSrcRel, &uSrcInfo) && uSrcInfo.isDirectory;
++	const bool opaque = inUpper && File::Exists(PathInRoot(upperPath_, uSrcRel) / kOpaqueMarker);
++	const bool inLower = !opaque && !IsLowerHidden(srcRel) &&
++		ResolveInRoot(lowerPath_, lowerFlags_, srcRel, &lSrcRel, &lSrcInfo) && lSrcInfo.isDirectory;
++
++	std::vector<File::FileInfo> uFiles;
++	std::vector<File::FileInfo> lFiles;
++	if (inUpper) {
++		File::GetFilesInDir(PathInRoot(upperPath_, uSrcRel), &uFiles, nullptr, File::GETFILES_GETHIDDEN);
++	}
++	if (inLower) {
++		File::GetFilesInDir(PathInRoot(lowerPath_, lSrcRel), &lFiles, nullptr, File::GETFILES_GETHIDDEN);
++	}
++
++	std::string dstParent, dstLeaf;
++	SplitParentAndLeaf(dstRel, &dstParent, &dstLeaf);
++	ClearWhiteoutInUpper(dstParent, dstLeaf);
++
++	std::string uDstRel;
++	if (!EnsureUpperDir(dstRel, &uDstRel)) {
++		return false;
++	}
++
++	std::unordered_set<std::string> whitedOut;
++	std::unordered_set<std::string> seenUpper;
++
++	if (inUpper) {
++		for (const File::FileInfo &f : uFiles) {
++			if (IsWhiteoutName(f.name)) {
++				if (f.name != kOpaqueMarker) {
++					whitedOut.insert(AsciiLower(std::string_view(f.name).substr(kWhiteoutPrefixLen)));
++				}
++				continue;
++			}
++			seenUpper.insert(AsciiLower(f.name));
++			const std::string childSrc = JoinRel(srcRel, f.name);
++			const std::string childDst = JoinRel(uDstRel, f.name);
++			if (f.isDirectory) {
++				if (!CopyMergedDirTreeToUpper(childSrc, childDst, depth + 1)) {
++					return false;
++				}
++			} else {
++				const Path dstFile = upperPath_ / childDst;
++				if (!File::Copy(f.fullName, dstFile)) {
++					File::Delete(dstFile, true);
++					return false;
++				}
++				File::SetFileWritable(dstFile, true);
++			}
++		}
++	}
++
++	if (inLower) {
++		for (const File::FileInfo &f : lFiles) {
++			if (IsWhiteoutName(f.name)) {
++				continue;
++			}
++			const std::string key = AsciiLower(f.name);
++			if (whitedOut.count(key) || seenUpper.count(key)) {
++				continue;
++			}
++			const std::string childSrc = JoinRel(srcRel, f.name);
++			const std::string childDst = JoinRel(uDstRel, f.name);
++			if (f.isDirectory) {
++				if (!CopyMergedDirTreeToUpper(childSrc, childDst, depth + 1)) {
++					return false;
++				}
++			} else {
++				const Path dstFile = upperPath_ / childDst;
++				if (!File::Copy(f.fullName, dstFile)) {
++					File::Delete(dstFile, true);
++					return false;
++				}
++				File::SetFileWritable(dstFile, true);
++			}
++		}
++	}
++
++	// Mark opaque AFTER copying children so lower descendants remain readable during
++	// case-only renames while unrelated lower children cannot leak in afterward.
++	File::FileInfo lowerDstInfo;
++	if (ResolveInRoot(lowerPath_, lowerFlags_, dstRel, nullptr, &lowerDstInfo) && lowerDstInfo.isDirectory) {
++		if (!File::CreateEmptyFile(PathInRoot(upperPath_, uDstRel) / kOpaqueMarker)) {
++			return false;
++		}
++	}
++
++	return true;
++}
++
++void OverlayFileSystem::ResolveShortNames(std::string &path) {
++	if (!(upperFlags_ & FileSystemFlags::SIMULATE_FAT32) || path.find('~') == std::string::npos) {
++		return;
++	}
++	if (resolvingShortNames_) {
++		return;
++	}
++	resolvingShortNames_ = true;
++
++	std::vector<std::string_view> parts;
++	SplitString(path, '/', parts);
++
++	std::string resolved;
++	for (std::string_view rawPart : parts) {
++		std::string part(rawPart);
++		if (part.find('~') != std::string::npos) {
++			bool exists = false;
++			std::vector<PSPFileInfo> listing = GetDirListing(resolved, &exists);
++			if (exists) {
++				std::vector<std::string> shortNames;
++				GenerateFatShortNames(listing, &shortNames);
++				for (size_t i = 0; i < shortNames.size(); ++i) {
++					if (equalsNoCase(shortNames[i], part)) {
++						part = listing[i].name;
++						break;
++					}
++				}
++			}
++		}
++		if (!resolved.empty()) {
++			resolved += "/";
++		}
++		resolved += part;
++	}
++
++	resolvingShortNames_ = false;
++	path = resolved;
++}
++
++bool OverlayFileSystem::OpenHandleInternal(const std::string &rel, FileAccess pspAccess, DirectoryFileHandle *outHandle, u32 *errOut) const {
++	*errOut = 0;
++	if (pspAccess == FILEACCESS_NONE) {
++		*errOut = SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
++		return false;
++	}
++	if (rel.empty()) {
++		*errOut = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
++		return false;
++	}
++
++	const bool isWrite = (pspAccess & (FILEACCESS_WRITE | FILEACCESS_APPEND | FILEACCESS_CREATE | FILEACCESS_TRUNCATE)) != 0;
++
++	std::string uRel, lRel;
++	File::FileInfo uInfo, lInfo;
++	const bool inUpper = ResolveInRoot(upperPath_, upperFlags_, rel, &uRel, &uInfo);
++	const bool inLower = !IsLowerHidden(rel) && ResolveInRoot(lowerPath_, lowerFlags_, rel, &lRel, &lInfo);
++
++	if (!isWrite) {
++		if (inUpper) {
++			if (uInfo.isDirectory) {
++				*errOut = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
++				return false;
++			}
++			outHandle->fileSystemFlags_ = upperFlags_;
++			return outHandle->Open(upperPath_, uRel, pspAccess, *errOut);
++		}
++		if (inLower) {
++			if (lInfo.isDirectory) {
++				*errOut = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
++				return false;
++			}
++			outHandle->fileSystemFlags_ = lowerFlags_;
++			return outHandle->Open(lowerPath_, lRel, pspAccess, *errOut);
++		}
++		*errOut = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
++		return false;
++	}
++
++	const bool existsInMerged = inUpper || inLower;
++	const bool isDirInMerged = (inUpper && uInfo.isDirectory) || (!inUpper && inLower && lInfo.isDirectory);
++	if (isDirInMerged) {
++		*errOut = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
++		return false;
++	}
++	if ((pspAccess & FILEACCESS_CREATE) && (pspAccess & FILEACCESS_EXCL) && existsInMerged) {
++		*errOut = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
++		return false;
++	}
++	if (!(pspAccess & FILEACCESS_CREATE) && !existsInMerged) {
++		*errOut = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
++		return false;
++	}
++
++	std::string upperParentRel;
++	if (!EnsureUpperParentForMergedPath(rel, &upperParentRel)) {
++		*errOut = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
++		return false;
++	}
++
++	std::string targetRel;
++	if (inUpper) {
++		targetRel = uRel;
++	} else if (inLower) {
++		std::string lParent, lLeaf;
++		SplitParentAndLeaf(lRel, &lParent, &lLeaf);
++		if (!CopyUpFile(lRel, upperParentRel, lLeaf, &targetRel)) {
++			*errOut = SCE_KERNEL_ERROR_ERRNO_NO_PERM;
++			return false;
++		}
++	} else {
++		std::string parent, leaf;
++		SplitParentAndLeaf(rel, &parent, &leaf);
++		ClearWhiteoutInUpper(upperParentRel, leaf);
++		targetRel = JoinRel(upperParentRel, leaf);
++	}
++
++	outHandle->fileSystemFlags_ = upperFlags_;
++	return outHandle->Open(upperPath_, targetRel, pspAccess, *errOut);
++}
++
++int OverlayFileSystem::OpenFile(std::string filename, FileAccess access, const char *devicename) {
++	ResolveShortNames(filename);
++
++	OpenFileEntry entry;
++	u32 err = 0;
++	std::string rel;
++	bool success = false;
++	const FileAccess pspAccess = (FileAccess)(access & FILEACCESS_PSP_FLAGS);
++	if (NormalizeGuestPath(filename, &rel)) {
++		success = OpenHandleInternal(rel, pspAccess, &entry.hFile, &err);
++	}
++	if (err == 0 && !success) {
++		err = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
++	}
++
++	err = ReplayApplyDisk(ReplayAction::FILE_OPEN, err, CoreTiming::GetGlobalTimeUs());
++	if (err != 0) {
++		if (!(access & FILEACCESS_PPSSPP_QUIET)) {
++			ERROR_LOG(Log::FileSystem, "OverlayFileSystem::OpenFile('%s'): FAILED, access = %d", filename.c_str(), (int)pspAccess);
++		}
++		return err;
++	}
++
++#if defined(_WIN32) || defined(HAVE_LIBRETRO_VFS)
++	if (access & FILEACCESS_APPEND) {
++		entry.hFile.Seek(0, FILEMOVE_END);
++	}
++#endif
++
++	const u32 newHandle = hAlloc_->GetNewHandle();
++	entry.guestFilename = rel;
++	entry.access = pspAccess;
++	entries_[newHandle] = entry;
++	return newHandle;
++}
++
++void OverlayFileSystem::CloseFile(u32 handle) {
++	auto iter = entries_.find(handle);
++	if (iter != entries_.end()) {
++		hAlloc_->FreeHandle(handle);
++		iter->second.hFile.Close();
++		entries_.erase(iter);
++	} else {
++		ERROR_LOG(Log::FileSystem, "OverlayFileSystem: Cannot close file that hasn't been opened: %08x", handle);
++	}
++}
++
++bool OverlayFileSystem::OwnsHandle(u32 handle) {
++	return entries_.find(handle) != entries_.end();
++}
++
++int OverlayFileSystem::Ioctl(u32 handle, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 outlen, int &usec) {
++	return SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED;
++}
++
++PSPDevType OverlayFileSystem::DevType(u32 handle) {
++	return PSPDevType::FILE;
++}
++
++size_t OverlayFileSystem::ReadFile(u32 handle, u8 *pointer, s64 size) {
++	int ignored;
++	return ReadFile(handle, pointer, size, ignored);
++}
++
++size_t OverlayFileSystem::ReadFile(u32 handle, u8 *pointer, s64 size, int &usec) {
++	auto iter = entries_.find(handle);
++	if (iter != entries_.end()) {
++		if (size < 0) {
++			ERROR_LOG(Log::FileSystem, "OverlayFileSystem: Invalid read for %lld bytes from %s", (long long)size, iter->second.guestFilename.c_str());
++			return 0;
++		}
++		return iter->second.hFile.Read(pointer, size);
++	}
++	ERROR_LOG(Log::FileSystem, "OverlayFileSystem: Cannot read unopened handle %08x", handle);
++	return 0;
++}
++
++size_t OverlayFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size) {
++	int ignored;
++	return WriteFile(handle, pointer, size, ignored);
++}
++
++size_t OverlayFileSystem::WriteFile(u32 handle, const u8 *pointer, s64 size, int &usec) {
++	auto iter = entries_.find(handle);
++	if (iter != entries_.end()) {
++		return iter->second.hFile.Write(pointer, size);
++	}
++	ERROR_LOG(Log::FileSystem, "OverlayFileSystem: Cannot write unopened handle %08x", handle);
++	return 0;
++}
++
++size_t OverlayFileSystem::SeekFile(u32 handle, s64 position, FileMove type) {
++	auto iter = entries_.find(handle);
++	if (iter != entries_.end()) {
++		return iter->second.hFile.Seek(position, type);
++	}
++	ERROR_LOG(Log::FileSystem, "OverlayFileSystem: Cannot seek unopened handle %08x", handle);
++	return 0;
++}
++
++PSPFileInfo OverlayFileSystem::GetFileInfo(std::string filename) {
++	ResolveShortNames(filename);
++
++	PSPFileInfo x;
++	x.name = filename;
++
++	std::string rel;
++	if (!NormalizeGuestPath(filename, &rel)) {
++		return ReplayApplyDiskFileInfo(x, CoreTiming::GetGlobalTimeUs());
++	}
++
++	File::FileInfo info;
++	bool fromUpper = ResolveInRoot(upperPath_, upperFlags_, rel, nullptr, &info);
++	bool found = fromUpper;
++	if (!found && !IsLowerHidden(rel)) {
++		found = ResolveInRoot(lowerPath_, lowerFlags_, rel, nullptr, &info);
++	}
++	if (!found) {
++		return ReplayApplyDiskFileInfo(x, CoreTiming::GetGlobalTimeUs());
++	}
++
++	x.type = info.isDirectory ? FILETYPE_DIRECTORY : FILETYPE_NORMAL;
++	x.exists = true;
++	if (x.type != FILETYPE_DIRECTORY) {
++		x.size = info.size;
++	}
++	// Lower files are copy-on-write writable through the overlay.
++	x.access = PspAccessBits(info.isDirectory, fromUpper ? info.isWritable : true);
++	FillLocalTime(info.atime, &x.atime);
++	FillLocalTime(info.ctime, &x.ctime);
++	FillLocalTime(info.mtime, &x.mtime);
++	x.atimeUs = info.atimeUs;
++	x.ctimeUs = info.ctimeUs;
++	x.mtimeUs = info.mtimeUs;
++
++	return ReplayApplyDiskFileInfo(x, CoreTiming::GetGlobalTimeUs());
++}
++
++PSPFileInfo OverlayFileSystem::GetFileInfoByHandle(u32 handle) {
++	WARN_LOG(Log::FileSystem, "GetFileInfoByHandle not yet implemented for OverlayFileSystem");
++	return PSPFileInfo();
++}
++
++std::vector<PSPFileInfo> OverlayFileSystem::GetDirListing(std::string_view path, bool *exists) {
++	std::vector<PSPFileInfo> result;
++
++	std::string resolvedPath(path);
++	ResolveShortNames(resolvedPath);
++
++	std::string rel;
++	if (!NormalizeGuestPath(resolvedPath, &rel)) {
++		if (exists) {
++			*exists = false;
++		}
++		return ReplayApplyDiskListing(result, CoreTiming::GetGlobalTimeUs());
++	}
++
++	std::string uRel, lRel;
++	File::FileInfo uInfo, lInfo;
++	const bool uExists = ResolveInRoot(upperPath_, upperFlags_, rel, &uRel, &uInfo);
++	if (uExists && !uInfo.isDirectory) {
++		if (exists) {
++			*exists = false;
++		}
++		return ReplayApplyDiskListing(result, CoreTiming::GetGlobalTimeUs());
++	}
++	const bool inUpperDir = uExists && uInfo.isDirectory;
++	const bool isOpaque = inUpperDir && File::Exists(PathInRoot(upperPath_, uRel) / kOpaqueMarker);
++	const bool inLowerDir = !isOpaque && !IsLowerHidden(rel) &&
++		ResolveInRoot(lowerPath_, lowerFlags_, rel, &lRel, &lInfo) && lInfo.isDirectory;
++
++	if (!inUpperDir && !inLowerDir) {
++		if (exists) {
++			*exists = false;
++		}
++		return ReplayApplyDiskListing(result, CoreTiming::GetGlobalTimeUs());
++	}
++
++	const int listFlags = File::GETFILES_GETHIDDEN | File::GETFILES_GET_NAVIGATION_ENTRIES;
++	std::vector<File::FileInfo> navEntries;
++	std::vector<File::FileInfo> mergedEntries;
++	std::unordered_set<std::string> whitedOut;
++	std::unordered_set<std::string> seenUpper;
++
++	if (inUpperDir) {
++		std::vector<File::FileInfo> uFiles;
++		File::GetFilesInDir(PathInRoot(upperPath_, uRel), &uFiles, nullptr, listFlags);
++		for (File::FileInfo &f : uFiles) {
++			if (f.name == "." || f.name == "..") {
++				navEntries.push_back(std::move(f));
++				continue;
++			}
++			if (IsWhiteoutName(f.name)) {
++				if (f.name != kOpaqueMarker) {
++					whitedOut.insert(AsciiLower(std::string_view(f.name).substr(kWhiteoutPrefixLen)));
++				}
++				continue;
++			}
++			seenUpper.insert(AsciiLower(f.name));
++			mergedEntries.push_back(std::move(f));
++		}
++	}
++
++	if (inLowerDir) {
++		std::vector<File::FileInfo> lFiles;
++		File::GetFilesInDir(PathInRoot(lowerPath_, lRel), &lFiles, nullptr, listFlags);
++		for (File::FileInfo &f : lFiles) {
++			if (f.name == "." || f.name == "..") {
++				if (!inUpperDir) {
++					navEntries.push_back(std::move(f));
++				}
++				continue;
++			}
++			if (IsWhiteoutName(f.name)) {
++				continue;
++			}
++			const std::string key = AsciiLower(f.name);
++			if (whitedOut.count(key) || seenUpper.count(key)) {
++				continue;
++			}
++			f.isWritable = true;
++			mergedEntries.push_back(std::move(f));
++		}
++	}
++
++	std::sort(mergedEntries.begin(), mergedEntries.end());
++
++	std::vector<File::FileInfo> allFiles;
++	allFiles.reserve(navEntries.size() + mergedEntries.size());
++	for (auto &n : navEntries) {
++		allFiles.push_back(std::move(n));
++	}
++	for (auto &m : mergedEntries) {
++		allFiles.push_back(std::move(m));
++	}
++
++	const bool hideISOFiles = PSP_CoreParameter().compat.flags().HideISOFiles;
++	for (const File::FileInfo &file : allFiles) {
++		PSPFileInfo entry;
++		if (Flags() & FileSystemFlags::SIMULATE_FAT32) {
++			entry.name = SimulateVFATBug(file.name);
++		} else {
++			entry.name = file.name;
++		}
++		if (hideISOFiles) {
++			if (endsWithNoCase(entry.name, ".cso") || endsWithNoCase(entry.name, ".iso") || endsWithNoCase(entry.name, ".chd")) {
++				continue;
++			}
++		}
++		if (file.name == "..") {
++			entry.size = 4096;
++		} else if (file.isDirectory) {
++			entry.size = 0;
++		} else {
++			entry.size = file.size;
++		}
++		entry.type = file.isDirectory ? FILETYPE_DIRECTORY : FILETYPE_NORMAL;
++		entry.access = PspAccessBits(file.isDirectory, file.isWritable);
++		entry.exists = file.exists;
++		FillLocalTime(file.atime, &entry.atime);
++		FillLocalTime(file.ctime, &entry.ctime);
++		FillLocalTime(file.mtime, &entry.mtime);
++		result.push_back(std::move(entry));
++	}
++
++	if (exists) {
++		*exists = true;
++	}
++	return ReplayApplyDiskListing(result, CoreTiming::GetGlobalTimeUs());
++}
++
++bool OverlayFileSystem::MkDir(const std::string &dirname) {
++	std::string rel;
++	if (!NormalizeGuestPath(dirname, &rel) || rel.empty()) {
++		return ReplayApplyDisk(ReplayAction::MKDIR, false, CoreTiming::GetGlobalTimeUs()) != 0;
++	}
++
++	std::vector<std::string> parts;
++	SplitComponents(rel, &parts);
++
++	std::string curUpperRel;
++	std::string curGuestRel;
++	for (const std::string &part : parts) {
++		const std::string nextGuestRel = JoinRel(curGuestRel, part);
++		std::string existingUpper;
++		File::FileInfo existing;
++		if (ResolveInRoot(upperPath_, upperFlags_, nextGuestRel, &existingUpper, &existing)) {
++			if (!existing.isDirectory) {
++				return ReplayApplyDisk(ReplayAction::MKDIR, false, CoreTiming::GetGlobalTimeUs()) != 0;
++			}
++			curUpperRel = std::move(existingUpper);
++			curGuestRel = nextGuestRel;
++			continue;
++		}
++
++		const bool hadWhiteout = FindWhiteoutInUpper(curUpperRel, part, nullptr);
++		const bool lowerHiddenByAncestor = IsLowerAncestorHidden(nextGuestRel);
++		std::string lRel;
++		File::FileInfo lowerInfo;
++		const bool lowerExists = !lowerHiddenByAncestor && ResolveInRoot(lowerPath_, lowerFlags_, nextGuestRel, &lRel, &lowerInfo);
++		if (!hadWhiteout && lowerExists && !lowerInfo.isDirectory) {
++			return ReplayApplyDisk(ReplayAction::MKDIR, false, CoreTiming::GetGlobalTimeUs()) != 0;
++		}
++
++		std::string createLeaf = part;
++		if (!hadWhiteout && lowerExists && lowerInfo.isDirectory) {
++			std::string lParent;
++			SplitParentAndLeaf(lRel, &lParent, &createLeaf);
++		}
++		ClearWhiteoutInUpper(curUpperRel, part);
++		const std::string nextUpperRel = JoinRel(curUpperRel, createLeaf);
++		if (!File::CreateFullPath(upperPath_ / nextUpperRel)) {
++			return ReplayApplyDisk(ReplayAction::MKDIR, false, CoreTiming::GetGlobalTimeUs()) != 0;
++		}
++		if (hadWhiteout && lowerExists && lowerInfo.isDirectory) {
++			File::CreateEmptyFile(upperPath_ / nextUpperRel / kOpaqueMarker);
++		}
++		curUpperRel = nextUpperRel;
++		curGuestRel = nextGuestRel;
++	}
++
++	MemoryStick_NotifyWrite();
++	return ReplayApplyDisk(ReplayAction::MKDIR, true, CoreTiming::GetGlobalTimeUs()) != 0;
++}
++
++bool OverlayFileSystem::RmDir(const std::string &dirname) {
++	std::string rel;
++	if (!NormalizeGuestPath(dirname, &rel) || rel.empty()) {
++		return ReplayApplyDisk(ReplayAction::RMDIR, false, CoreTiming::GetGlobalTimeUs()) != 0;
++	}
++
++	std::string uRel, lRel;
++	File::FileInfo uInfo, lInfo;
++	const bool inUpper = ResolveInRoot(upperPath_, upperFlags_, rel, &uRel, &uInfo);
++	const bool inLowerVisible = !IsLowerHidden(rel) && ResolveInRoot(lowerPath_, lowerFlags_, rel, &lRel, &lInfo);
++	const bool inLowerUnderNonOpaque = !IsLowerAncestorHidden(rel) && ResolveInRoot(lowerPath_, lowerFlags_, rel, &lRel, &lInfo);
++
++	if ((inUpper && !uInfo.isDirectory) || (!inUpper && (!inLowerVisible || !lInfo.isDirectory))) {
++		return ReplayApplyDisk(ReplayAction::RMDIR, false, CoreTiming::GetGlobalTimeUs()) != 0;
++	}
++
++	bool result = true;
++	if (inUpper) {
++		// sceIoRmdir validates logical emptiness before calling RmDir; DirectoryFileSystem::RmDir
++		// deletes recursively (e.g. SavedataParam) and upper may also hold hidden .wh.* markers.
++		result = File::DeleteDirRecursively(upperPath_ / uRel);
++	}
++	if (result && inLowerUnderNonOpaque) {
++		std::string parentRel, leaf;
++		SplitParentAndLeaf(lRel, &parentRel, &leaf);
++		result = CreateWhiteoutInUpper(parentRel, leaf);
++	}
++
++	MemoryStick_NotifyWrite();
++	return ReplayApplyDisk(ReplayAction::RMDIR, result, CoreTiming::GetGlobalTimeUs()) != 0;
++}
++
++bool OverlayFileSystem::RemoveFile(const std::string &filename) {
++	std::string resolved = filename;
++	ResolveShortNames(resolved);
++
++	std::string rel;
++	if (!NormalizeGuestPath(resolved, &rel) || rel.empty()) {
++		return ReplayApplyDisk(ReplayAction::FILE_REMOVE, false, CoreTiming::GetGlobalTimeUs()) != 0;
++	}
++
++	std::string uRel, lRel;
++	File::FileInfo uInfo, lInfo;
++	const bool inUpper = ResolveInRoot(upperPath_, upperFlags_, rel, &uRel, &uInfo);
++	const bool inLowerVisible = !IsLowerHidden(rel) && ResolveInRoot(lowerPath_, lowerFlags_, rel, &lRel, &lInfo);
++	const bool inLowerUnderNonOpaque = !IsLowerAncestorHidden(rel) && ResolveInRoot(lowerPath_, lowerFlags_, rel, &lRel, &lInfo);
++
++	if ((inUpper && uInfo.isDirectory) || (!inUpper && (!inLowerVisible || lInfo.isDirectory))) {
++		return ReplayApplyDisk(ReplayAction::FILE_REMOVE, false, CoreTiming::GetGlobalTimeUs()) != 0;
++	}
++
++	bool result = true;
++	if (inUpper) {
++		result = File::Delete(upperPath_ / uRel, true);
++	}
++	if (result && inLowerUnderNonOpaque) {
++		std::string parentRel, leaf;
++		SplitParentAndLeaf(lRel, &parentRel, &leaf);
++		result = CreateWhiteoutInUpper(parentRel, leaf);
++	}
++
++	MemoryStick_NotifyWrite();
++	return ReplayApplyDisk(ReplayAction::FILE_REMOVE, result, CoreTiming::GetGlobalTimeUs()) != 0;
++}
++
++int OverlayFileSystem::RenameFile(const std::string &from, const std::string &to) {
++	std::string fullTo = to;
++	size_t chop_at = to.find_last_of('/');
++	if (chop_at != std::string::npos) {
++		fullTo = to.substr(chop_at + 1);
++	}
++	size_t dirname_end = from.find_last_of('/');
++	if (dirname_end != std::string::npos) {
++		fullTo = from.substr(0, dirname_end + 1) + fullTo;
++	}
++	return MoveFileToPath(from, fullTo);
++}
++
++int OverlayFileSystem::MoveFileToPath(const std::string &from, const std::string &to) {
++	std::string fromRel, toRel;
++	if (!NormalizeGuestPath(from, &fromRel) || !NormalizeGuestPath(to, &toRel) || fromRel.empty() || toRel.empty()) {
++		return ReplayApplyDisk(ReplayAction::FILE_RENAME, -1, CoreTiming::GetGlobalTimeUs());
++	}
++	if (fromRel == toRel) {
++		return ReplayApplyDisk(ReplayAction::FILE_RENAME, SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS, CoreTiming::GetGlobalTimeUs());
++	}
++
++	std::string uFromRel, lFromRel, lFromExactRel;
++	File::FileInfo uFromInfo, lFromInfo;
++	const bool fromInUpper = ResolveInRoot(upperPath_, upperFlags_, fromRel, &uFromRel, &uFromInfo);
++	const bool fromInLowerVisible = !IsLowerHidden(fromRel) && ResolveInRoot(lowerPath_, lowerFlags_, fromRel, &lFromRel, &lFromInfo);
++	const bool fromInLowerUnderNonOpaque = !IsLowerAncestorHidden(fromRel) && ResolveInRoot(lowerPath_, lowerFlags_, fromRel, &lFromExactRel, &lFromInfo);
++
++	if (!fromInUpper && !fromInLowerVisible) {
++		return ReplayApplyDisk(ReplayAction::FILE_RENAME, -1, CoreTiming::GetGlobalTimeUs());
++	}
++	const bool fromIsDir = fromInUpper ? uFromInfo.isDirectory : lFromInfo.isDirectory;
++
++	// Reject moving a directory inside itself.
++	if (fromIsDir && startsWithNoCase(toRel, fromRel + "/")) {
++		return ReplayApplyDisk(ReplayAction::FILE_RENAME, -1, CoreTiming::GetGlobalTimeUs());
++	}
++
++	std::string uToParent;
++	if (!EnsureUpperParentForMergedPath(toRel, &uToParent)) {
++		return ReplayApplyDisk(ReplayAction::FILE_RENAME, -1, CoreTiming::GetGlobalTimeUs());
++	}
++
++	std::string uToExisting;
++	File::FileInfo uToInfo, lToInfo;
++	const bool toInUpper = ResolveInRoot(upperPath_, upperFlags_, toRel, &uToExisting, &uToInfo);
++	const bool toInLowerVisible = !IsLowerHidden(toRel) && ResolveInRoot(lowerPath_, lowerFlags_, toRel, nullptr, &lToInfo);
++	const bool toExists = toInUpper || toInLowerVisible;
++	const bool toIsDir = toInUpper ? uToInfo.isDirectory : (toInLowerVisible && lToInfo.isDirectory);
++	const bool sameCaseInsensitive = equalsNoCase(fromRel, toRel);
++
++	if (toExists && !sameCaseInsensitive && (fromIsDir != toIsDir || fromIsDir)) {
++		return ReplayApplyDisk(ReplayAction::FILE_RENAME, SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS, CoreTiming::GetGlobalTimeUs());
++	}
++
++	std::string toParentIgnored, toLeaf;
++	SplitParentAndLeaf(toRel, &toParentIgnored, &toLeaf);
++	const std::string dstUpperRel = JoinRel(uToParent, toLeaf);
++	std::string fromParent, fromLeaf;
++	SplitParentAndLeaf(fromInLowerUnderNonOpaque ? lFromExactRel : fromRel, &fromParent, &fromLeaf);
++
++	bool ok = false;
++	if (fromIsDir) {
++		if (sameCaseInsensitive && fromInUpper) {
++			ok = (uFromRel == dstUpperRel) || File::Rename(upperPath_ / uFromRel, upperPath_ / dstUpperRel);
++		} else if (CopyMergedDirTreeToUpper(fromRel, dstUpperRel, 0)) {
++			ok = true;
++			if (fromInUpper && !equalsNoCase(uFromRel, dstUpperRel)) {
++				File::DeleteDirRecursively(upperPath_ / uFromRel);
++			}
++			if (fromInLowerUnderNonOpaque && !sameCaseInsensitive) {
++				CreateWhiteoutInUpper(fromParent, fromLeaf);
++			}
++		}
++	} else {
++		ClearWhiteoutInUpper(uToParent, toLeaf);
++		if (fromInUpper) {
++			ok = File::Rename(upperPath_ / uFromRel, upperPath_ / dstUpperRel);
++		} else {
++			ok = CopyUpFile(lFromRel, uToParent, toLeaf, nullptr);
++		}
++		if (ok && (upperFlags_ & FileSystemFlags::CASE_SENSITIVE) && toInUpper && !sameCaseInsensitive && uToExisting != dstUpperRel) {
++			File::Delete(upperPath_ / uToExisting, true);
++		}
++		if (ok && fromInLowerUnderNonOpaque && !sameCaseInsensitive) {
++			CreateWhiteoutInUpper(fromParent, fromLeaf);
++		}
++	}
++
++	int result = ok ? 0 : (int)SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS;
++	MemoryStick_NotifyWrite();
++	return ReplayApplyDisk(ReplayAction::FILE_RENAME, result, CoreTiming::GetGlobalTimeUs());
++}
++
++bool OverlayFileSystem::SetFileWritable(const std::string &filename, bool writable) {
++	std::string rel;
++	if (!NormalizeGuestPath(filename, &rel) || rel.empty()) {
++		return false;
++	}
++	std::string uRel, lRel;
++	File::FileInfo uInfo, lInfo;
++	if (ResolveInRoot(upperPath_, upperFlags_, rel, &uRel, &uInfo)) {
++		return File::SetFileWritable(upperPath_ / uRel, writable);
++	}
++	if (!IsLowerHidden(rel) && ResolveInRoot(lowerPath_, lowerFlags_, rel, &lRel, &lInfo) && !lInfo.isDirectory) {
++		std::string upperParent;
++		if (!EnsureUpperParentForMergedPath(rel, &upperParent)) {
++			return false;
++		}
++		std::string lParent, lLeaf;
++		SplitParentAndLeaf(lRel, &lParent, &lLeaf);
++		std::string copied;
++		if (!CopyUpFile(lRel, upperParent, lLeaf, &copied)) {
++			return false;
++		}
++		return File::SetFileWritable(upperPath_ / copied, writable);
++	}
++	return false;
++}
++
++u64 OverlayFileSystem::FreeDiskSpace(const std::string &path) {
++	int64_t result = 0;
++	if (free_disk_space(upperPath_, result)) {
++		return ReplayApplyDisk64(ReplayAction::FREESPACE, (uint64_t)result, CoreTiming::GetGlobalTimeUs());
++	}
++	return ReplayApplyDisk64(ReplayAction::FREESPACE, std::numeric_limits<u64>::max(), CoreTiming::GetGlobalTimeUs());
++}
++
++bool OverlayFileSystem::ComputeRecursiveDirSizeIfFast(const std::string &path, int64_t *size) {
++	// Let MetaFileSystem walk GetDirListing so merged upper/lower/whiteout sizes are exact.
++	return false;
++}
++
++void OverlayFileSystem::DoState(PointerWrap &p) {
++	// Keep wire compatibility with DirectoryFileSystem savestates.
++	auto s = p.Section("DirectoryFileSystem", 0, 2);
++	if (!s) {
++		return;
++	}
++
++	u32 num = (u32)entries_.size();
++	Do(p, num);
++
++	if (p.mode == p.MODE_READ) {
++		CloseAll();
++		for (u32 i = 0; i < num; ++i) {
++			u32 key;
++			OpenFileEntry entry;
++			Do(p, key);
++			Do(p, entry.guestFilename);
++			Do(p, entry.access);
++			if (HasParentDirComponent(entry.guestFilename)) {
++				ERROR_LOG(Log::FileSystem, "OverlayFileSystem: Savestate has a file name with a parent directory reference");
++				p.SetError(p.ERROR_FAILURE);
++				return;
++			}
++			std::string rel;
++			u32 err = 0;
++			bool opened = NormalizeGuestPath(entry.guestFilename, &rel) &&
++				OpenHandleInternal(rel, (FileAccess)(entry.access & ~FILEACCESS_EXCL), &entry.hFile, &err);
++			bool brokenFile = !opened;
++			if (!opened) {
++				ERROR_LOG(Log::FileSystem, "OverlayFileSystem: Failed to reopen file while loading state: %s", entry.guestFilename.c_str());
++			}
++			u32 position;
++			Do(p, position);
++			if (opened && position != entry.hFile.Seek(position, FILEMOVE_BEGIN)) {
++				ERROR_LOG(Log::FileSystem, "OverlayFileSystem: Failed to restore seek position while loading state: %s", entry.guestFilename.c_str());
++				brokenFile = true;
++			}
++			if (s >= 2) {
++				Do(p, entry.hFile.needsTrunc_);
++			} else {
++				entry.hFile.needsTrunc_ = -1;
++			}
++			if (!brokenFile) {
++				entry.guestFilename = rel;
++				entries_[key] = entry;
++			} else if (opened) {
++				entry.hFile.needsTrunc_ = -1;
++				entry.hFile.Close();
++			}
++		}
++	} else {
++		for (auto &kv : entries_) {
++			u32 key = kv.first;
++			Do(p, key);
++			Do(p, kv.second.guestFilename);
++			Do(p, kv.second.access);
++			u32 position = (u32)kv.second.hFile.Seek(0, FILEMOVE_CURRENT);
++			Do(p, position);
++			Do(p, kv.second.hFile.needsTrunc_);
++		}
++	}
++}
+diff --git a/Core/FileSystems/OverlayFileSystem.h b/Core/FileSystems/OverlayFileSystem.h
+new file mode 100644
+index 0000000..05cf8ea
+--- /dev/null
++++ b/Core/FileSystems/OverlayFileSystem.h
+@@ -0,0 +1,105 @@
++// Copyright (c) 2026- PPSSPP Project / Gizlet OS Contributors.
++
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, version 2.0 or later versions.
++
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License 2.0 for more details.
++
++// A copy of the GPL 2.0 should have been included with the program.
++// If not, see http://www.gnu.org/licenses/
++
++#pragma once
++
++#include <map>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "Common/File/DirListing.h"
++#include "Common/File/Path.h"
++#include "Core/FileSystems/DirectoryFileSystem.h"
++#include "Core/FileSystems/FileSystem.h"
++
++// Copy-on-write overlay filesystem pairing a read-only lower directory (e.g. a
++// read-only app bundle or exFAT/squashfs ROM directory) with a writable upper
++// directory (inside the Memory Stick save tree).
++//
++// All upper-layer state uses plain regular files and directories (lazy 0-byte
++// `.wh.<name>` whiteouts and `.wh..wh..opq` opaque markers) with no xattrs,
++// symlinks, or device nodes so saves remain portable across ZIP backups and
++// unprivileged sandboxes.
++class OverlayFileSystem : public IFileSystem {
++public:
++	OverlayFileSystem(IHandleAllocator *_hAlloc, const Path &_lowerPath, const Path &_upperPath, FileSystemFlags _flags = FileSystemFlags::NONE);
++	~OverlayFileSystem();
++
++	void CloseAll();
++
++	void DoState(PointerWrap &p) override;
++	std::vector<PSPFileInfo> GetDirListing(std::string_view path, bool *exists = nullptr) override;
++	int      OpenFile(std::string filename, FileAccess access, const char *devicename = nullptr) override;
++	void     CloseFile(u32 handle) override;
++	size_t   ReadFile(u32 handle, u8 *pointer, s64 size) override;
++	size_t   ReadFile(u32 handle, u8 *pointer, s64 size, int &usec) override;
++	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size) override;
++	size_t   WriteFile(u32 handle, const u8 *pointer, s64 size, int &usec) override;
++	size_t   SeekFile(u32 handle, s64 position, FileMove type) override;
++	PSPFileInfo GetFileInfo(std::string filename) override;
++	PSPFileInfo GetFileInfoByHandle(u32 handle) override;
++	bool     OwnsHandle(u32 handle) override;
++	int      Ioctl(u32 handle, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 outlen, int &usec) override;
++	PSPDevType DevType(u32 handle) override;
++
++	bool MkDir(const std::string &dirname) override;
++	bool RmDir(const std::string &dirname) override;
++	int  RenameFile(const std::string &from, const std::string &to) override;
++	int  MoveFileToPath(const std::string &from, const std::string &to) override;
++	bool RemoveFile(const std::string &filename) override;
++	bool SetFileWritable(const std::string &filename, bool writable) override;
++	FileSystemFlags Flags() const override { return upperFlags_; }
++	u64 FreeDiskSpace(const std::string &path) override;
++
++	bool ComputeRecursiveDirSizeIfFast(const std::string &path, int64_t *size) override;
++	void Describe(char *buf, size_t size) const override {
++		snprintf(buf, size, "Overlay: %s + %s", lowerPath_.c_str(), upperPath_.c_str());
++	}
++
++private:
++	struct OpenFileEntry {
++		DirectoryFileHandle hFile;
++		std::string guestFilename;
++		FileAccess access = FILEACCESS_NONE;
++	};
++
++	using EntryMap = std::map<u32, OpenFileEntry>;
++
++	static bool NormalizeGuestPath(std::string_view raw, std::string *out);
++	static void SplitParentAndLeaf(const std::string &rel, std::string *parent, std::string *leaf);
++
++	bool ResolveInRoot(const Path &root, FileSystemFlags rootFlags, const std::string &rel, std::string *resolvedRel, File::FileInfo *infoOut) const;
++	bool FindWhiteoutInUpper(const std::string &parentRel, const std::string &leaf, Path *outWhPath) const;
++	bool IsDirOpaqueInUpper(const std::string &dirRel) const;
++	bool IsLowerHidden(const std::string &rel) const;
++	bool IsLowerAncestorHidden(const std::string &rel) const;
++
++	bool EnsureUpperDir(const std::string &dirRel, std::string *outUpperRel) const;
++	bool EnsureUpperParentForMergedPath(const std::string &rel, std::string *outUpperParentRel) const;
++	void ClearWhiteoutInUpper(const std::string &parentRel, const std::string &leaf) const;
++	bool CreateWhiteoutInUpper(const std::string &parentRel, const std::string &leaf) const;
++	bool CopyUpFile(const std::string &lowerRel, const std::string &upperParentRel, const std::string &leaf, std::string *outUpperRel) const;
++	bool CopyMergedDirTreeToUpper(const std::string &srcRel, const std::string &dstRel, int depth) const;
++	bool OpenHandleInternal(const std::string &rel, FileAccess pspAccess, DirectoryFileHandle *outHandle, u32 *errOut) const;
++	void ResolveShortNames(std::string &path);
++
++	EntryMap entries_;
++	Path lowerPath_;
++	Path upperPath_;
++	IHandleAllocator *hAlloc_;
++	FileSystemFlags lowerFlags_;
++	FileSystemFlags upperFlags_;
++	bool resolvingShortNames_ = false;
++};
+diff --git a/Core/PSPLoaders.cpp b/Core/PSPLoaders.cpp
+index 3ca9d6c..db05283 100644
+--- a/Core/PSPLoaders.cpp
++++ b/Core/PSPLoaders.cpp
+@@ -28,6 +28,10 @@
+ #include "Common/StringUtils.h"
+ #ifdef _WIN32
+ #include "Common/CommonWindows.h"
++#else
++#include <cerrno>
++#include <sys/statvfs.h>
++#include <unistd.h>
+ #endif
+ #include "Common/Data/Text/I18n.h"
+ #include "Common/System/OSD.h"
+@@ -42,6 +46,7 @@
+ #include "Core/FileSystems/DirectoryFileSystem.h"
+ #include "Core/FileSystems/ISOFileSystem.h"
+ #include "Core/FileSystems/MetaFileSystem.h"
++#include "Core/FileSystems/OverlayFileSystem.h"
+ #include "Core/FileSystems/VirtualDiscFileSystem.h"
+ 
+ #include "Core/Loaders.h"
+@@ -580,6 +585,22 @@ static Path NormalizePath(const Path &path) {
+ #endif
+ }
+ 
++static bool IsHostDirReadOnly(const Path &dir) {
++#if !PPSSPP_PLATFORM(WINDOWS)
++	if (dir.Type() != PathType::NATIVE) {
++		return false;
++	}
++	struct statvfs sv{};
++	if (statvfs(dir.c_str(), &sv) == 0 && (sv.f_flag & ST_RDONLY) != 0) {
++		return true;
++	}
++	if (access(dir.c_str(), W_OK) != 0 && (errno == EROFS || errno == EACCES || errno == EPERM)) {
++		return true;
++	}
++#endif
++	return false;
++}
++
+ bool Load_PSP_ELF_PBP(FileLoader *fileLoader, std::string_view discId, bool loadGameConfigs, std::string *error_string) {
+ 	// Set by --mount, which also lets the VSH boot with a disc in the drive.
+ 	if (PSP_CoreParameter().mountIsoLoader != nullptr) {
+@@ -609,10 +630,23 @@ bool Load_PSP_ELF_PBP(FileLoader *fileLoader, std::string_view discId, bool load
+ 		path = AndroidContentURI(full_path.GetDirectory()).FilePath();
+ 	}
+ 
+-	// TODO: More robust check.
++	// Only treat a PSP/GAME/ path as ms0: when it actually resides inside the Memory Stick.
+ 	size_t pos = path.find("PSP/GAME/");
+ 	std::string ms_path;
++	bool underMemStick = false;
+ 	if (pos != std::string::npos) {
++		if (full_path.Type() == PathType::CONTENT_URI || g_Config.memStickDirectory.empty()) {
++			underMemStick = true;
++		} else {
++			const Path memStickNorm = NormalizePath(g_Config.memStickDirectory);
++			const Path pathNorm = NormalizePath(Path(path));
++			const std::string msStr = memStickNorm.ToString();
++			const std::string pStr = pathNorm.ToString();
++			underMemStick = !msStr.empty() && pStr.size() > msStr.size() && startsWith(pStr, msStr) &&
++				(msStr.back() == '/' || msStr.back() == '\\' || pStr[msStr.size()] == '/' || pStr[msStr.size()] == '\\');
++		}
++	}
++	if (underMemStick) {
+ 		ms_path = "ms0:/" + path.substr(pos) + "/";
+ 	} else {
+ 		// We map host0: to the containing directory, see below. This will also be set as the current dir
+@@ -666,7 +700,17 @@ bool Load_PSP_ELF_PBP(FileLoader *fileLoader, std::string_view discId, bool load
+ 		host0Dir = full_path.NavigateUp();
+ 	}
+ 
+-	auto fs = std::make_shared<DirectoryFileSystem>(&pspFileSystem, host0Dir, FileSystemFlags::SIMULATE_FAT32 | FileSystemFlags::CARD);
++	std::shared_ptr<IFileSystem> fs;
++	if (IsHostDirReadOnly(host0Dir) && !g_Config.memStickDirectory.empty()) {
++		const Path overlayDir = GetSysDirectory(DIRECTORY_PSP) / "HOST0";
++		if (File::CreateFullPath(overlayDir) && !IsHostDirReadOnly(overlayDir)) {
++			INFO_LOG(Log::Loader, "Mounting read-only host0: '%s' with writable overlay '%s'", host0Dir.c_str(), overlayDir.c_str());
++			fs = std::make_shared<OverlayFileSystem>(&pspFileSystem, host0Dir, overlayDir, FileSystemFlags::SIMULATE_FAT32 | FileSystemFlags::CARD);
++		}
++	}
++	if (!fs) {
++		fs = std::make_shared<DirectoryFileSystem>(&pspFileSystem, host0Dir, FileSystemFlags::SIMULATE_FAT32 | FileSystemFlags::CARD);
++	}
+ 	pspFileSystem.Mount("host0:", fs);
+ 
+ 	std::string finalName = ms_path + file;
