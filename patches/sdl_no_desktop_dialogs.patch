@@ -1,0 +1,301 @@
+# Disable desktop-only file dialogs and xdg-open helpers on non-X11/Wayland Linux
+# sessions (KMSDRM sandbox), fix portable-file-dialogs calling exit(1) instead of
+# _exit(1) after fork() in a multi-threaded process, and gate missing UI buttons.
+diff --git a/SDL/SDLMain.cpp b/SDL/SDLMain.cpp
+index 8cb419b..db27de1 100644
+--- a/SDL/SDLMain.cpp
++++ b/SDL/SDLMain.cpp
+@@ -819,6 +819,9 @@ static void InitializeFilters(std::vector<std::string> &filters, BrowseFileType
+ #if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
+ // Opens a file or folder in whatever the desktop associates with it, without blocking the caller.
+ static void LaunchXdgOpen(const std::string &path) {
++	if (!HasLinuxDesktopSession()) {
++		return;
++	}
+ 	pid_t pid = fork();
+ 	if (pid == 0) {
+ 		execlp("xdg-open", "xdg-open", path.c_str(), nullptr);
+@@ -827,6 +830,17 @@ static void LaunchXdgOpen(const std::string &path) {
+ }
+ #endif
+ 
++#if !PPSSPP_PLATFORM(MAC) && !PPSSPP_PLATFORM(IOS) && !PPSSPP_PLATFORM(SWITCH)
++static bool CanUsePortableFileDialogs() {
++#if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
++	if (!HasLinuxDesktopSession()) {
++		return false;
++	}
++#endif
++	return pfd::settings::available();
++}
++#endif
++
+ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string &param1, const std::string &param2, int64_t param3, int64_t param4) {
+ 	switch (type) {
+ 	case SystemRequestType::RESTART_APP:
+@@ -910,6 +924,10 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
+ #elif !PPSSPP_PLATFORM(SWITCH)
+ 	case SystemRequestType::BROWSE_FOR_IMAGE:
+ 	{
++		if (!CanUsePortableFileDialogs()) {
++			g_requestManager.PostSystemFailure(requestId);
++			return true;
++		}
+ 		// TODO: Add non-blocking support.
+ 		const std::string &title = param1;
+ 		std::vector<std::string> filters;
+@@ -925,6 +943,10 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
+ 	case SystemRequestType::BROWSE_FOR_FILE:
+ 	case SystemRequestType::BROWSE_FOR_FILE_SAVE:
+ 	{
++		if (!CanUsePortableFileDialogs()) {
++			g_requestManager.PostSystemFailure(requestId);
++			return true;
++		}
+ 		// TODO: Add non-blocking support.
+ 		const BrowseFileType browseType = (BrowseFileType)param3;
+ 		std::string initialFilename = param2;
+@@ -950,6 +972,10 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
+ 	}
+ 	case SystemRequestType::BROWSE_FOR_FOLDER:
+ 	{
++		if (!CanUsePortableFileDialogs()) {
++			g_requestManager.PostSystemFailure(requestId);
++			return true;
++		}
+ 		// TODO: Add non-blocking support.
+ 		std::string result = pfd::select_folder(param1, param2).result();
+ 		if (!result.empty()) {
+@@ -1118,6 +1144,14 @@ void System_LaunchUrl(LaunchUrlType urlType, std::string_view url) {
+ 		ShellExecute(NULL, L"open", mailto.c_str(), NULL, NULL, SW_SHOWNORMAL);
+ #elif defined(__APPLE__)
+ 		OSXOpenURL(join("mailto:", url).c_str());
++#elif PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
++		if (!HasLinuxDesktopSession()) {
++			break;
++		}
++		int err = system(join("xdg-email ", url).c_str());
++		if (err) {
++			INFO_LOG(Log::System, "Would have gone to %.*s but xdg-utils seems not to be installed", STR_VIEW(url));
++		}
+ #else
+ 		int err = system(join("xdg-email ", url).c_str());
+ 		if (err) {
+@@ -1347,23 +1381,34 @@ bool System_GetPropertyBool(SystemProperty prop) {
+ 	case SYSPROP_MICROPHONE_NEEDS_POLLING:
+ 		return true;
+ 	case SYSPROP_HAS_TEXT_CLIPBOARD:
+-	case SYSPROP_CAN_SHOW_FILE:
+ #if PPSSPP_PLATFORM(WINDOWS) || PPSSPP_PLATFORM(MAC) || (PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID))
+ 		return true;
+ #else
+ 		return false;
++#endif
++	case SYSPROP_CAN_SHOW_FILE:
++#if PPSSPP_PLATFORM(WINDOWS) || PPSSPP_PLATFORM(MAC)
++		return true;
++#elif PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
++		return HasLinuxDesktopSession();
++#else
++		return false;
+ #endif
+ 	case SYSPROP_CAN_LAUNCH_URL:
+ #if defined(MOBILE_DEVICE) && !PPSSPP_PLATFORM(SWITCH)
+ 		return false;
++#elif PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
++		return HasLinuxDesktopSession();
+ #else
+ 		return true;
+ #endif
+ 	case SYSPROP_HAS_OPEN_DIRECTORY:
+-#if PPSSPP_PLATFORM(WINDOWS)
+-		return true;
+-#elif PPSSPP_PLATFORM(MAC) || (PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID))
++#if PPSSPP_PLATFORM(WINDOWS) || PPSSPP_PLATFORM(MAC)
+ 		return true;
++#elif PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
++		return HasLinuxDesktopSession();
++#else
++		return false;
+ #endif
+ 	case SYSPROP_HAS_BACK_BUTTON:
+ 		return true;
+@@ -1382,7 +1427,11 @@ bool System_GetPropertyBool(SystemProperty prop) {
+ 	case SYSPROP_CAN_JIT:
+ 		return true;
+ 	case SYSPROP_SUPPORTS_OPEN_FILE_IN_EDITOR:
++#if PPSSPP_PLATFORM(LINUX) && !PPSSPP_PLATFORM(ANDROID)
++		return HasLinuxDesktopSession();
++#else
+ 		return true;  // FileUtil.cpp: OpenFileInEditor
++#endif
+ #ifndef HTTPS_NOT_AVAILABLE
+ 	case SYSPROP_SUPPORTS_HTTPS:
+ 		// On Linux this also depends on whether libcurl could be loaded.
+@@ -1395,7 +1444,7 @@ case SYSPROP_HAS_FILE_BROWSER:
+ #elif PPSSPP_PLATFORM(SWITCH)
+ 		return false;
+ #else
+-		return pfd::settings::available();
++		return CanUsePortableFileDialogs();
+ #endif
+ 	case SYSPROP_HAS_ACCELEROMETER:
+ #if defined(MOBILE_DEVICE)
+diff --git a/SDL/SDLUtil.cpp b/SDL/SDLUtil.cpp
+index d363f07..7b5e715 100644
+--- a/SDL/SDLUtil.cpp
++++ b/SDL/SDLUtil.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include <SDL3/SDL.h>
+ 
+ #include "ppsspp_config.h"
+@@ -13,6 +14,16 @@
+ 
+ #include "SDL/SDLUtil.h"
+ 
++bool HasLinuxDesktopSession() {
++	const char *videoDriver = SDL_GetCurrentVideoDriver();
++	if (videoDriver && SDL_strcmp(videoDriver, "x11") != 0 && SDL_strcmp(videoDriver, "wayland") != 0) {
++		return false;
++	}
++	const char *display = std::getenv("DISPLAY");
++	const char *wayland = std::getenv("WAYLAND_DISPLAY");
++	return (display && display[0] != '\0') || (wayland && wayland[0] != '\0');
++}
++
+ bool DetermineVulkanWindowSystem(SDL_Window *window, WindowDesc *desc, std::string *errorMessage) {
+ 	_dbg_assert_(window);
+ 	SDL_PropertiesID windowProps = SDL_GetWindowProperties(window);
+diff --git a/SDL/SDLUtil.h b/SDL/SDLUtil.h
+index 7300d4b..67bf021 100644
+--- a/SDL/SDLUtil.h
++++ b/SDL/SDLUtil.h
+@@ -7,3 +7,4 @@
+ struct WindowDesc;
+ 
+ bool DetermineVulkanWindowSystem(SDL_Window *window, WindowDesc *desc, std::string *errorMessage);
++bool HasLinuxDesktopSession();
+diff --git a/UI/CwCheatScreen.cpp b/UI/CwCheatScreen.cpp
+index 2f84932..162bd93 100644
+--- a/UI/CwCheatScreen.cpp
++++ b/UI/CwCheatScreen.cpp
+@@ -247,7 +247,9 @@ void CwCheatScreen::CreateSettingsViews(UI::ViewGroup *leftColumn, bool inPopup)
+ 	std::string title = ApplySafeSubstitutions(cw->T("Import from %1"), "PSP/Cheats/cheat.db");
+ 
+ 	importGroup->Add(new Choice(title))->OnClick.Handle(this, &CwCheatScreen::OnImportCheat);
+-	importGroup->Add(new Choice(mm->T("Browse"), ImageID("I_FOLDER_OPEN")))->OnClick.Handle(this, &CwCheatScreen::OnImportBrowse);
++	if (System_GetPropertyBool(SYSPROP_HAS_FILE_BROWSER)) {
++		importGroup->Add(new Choice(mm->T("Browse"), ImageID("I_FOLDER_OPEN")))->OnClick.Handle(this, &CwCheatScreen::OnImportBrowse);
++	}
+ 
+ 	ChoiceGroup *optionsGroup = groups->Add(new ChoiceGroup(di->T("Options")));
+ 	Choice *searchChoice = optionsGroup->Add(new Choice(di->T("Search"), ImageID("I_SEARCH")));
+@@ -262,7 +264,9 @@ void CwCheatScreen::CreateSettingsViews(UI::ViewGroup *leftColumn, bool inPopup)
+ 		});
+ 	});
+ #if !defined(MOBILE_DEVICE)
+-	optionsGroup->Add(new Choice(cw->T("Edit Cheat File")))->OnClick.Handle(this, &CwCheatScreen::OnEditCheatFile);
++	if (System_GetPropertyBool(SYSPROP_SUPPORTS_OPEN_FILE_IN_EDITOR)) {
++		optionsGroup->Add(new Choice(cw->T("Edit Cheat File")))->OnClick.Handle(this, &CwCheatScreen::OnEditCheatFile);
++	}
+ #endif
+ 	optionsGroup->Add(new Choice(di->T("Disable All")))->OnClick.Handle(this, &CwCheatScreen::OnDisableAll);
+ 	optionsGroup->Add(new PopupSliderChoice(&g_Config.iCwCheatRefreshIntervalMs, 1, 1000, 77, cw->T("Refresh interval"), 1, screenManager()))->SetFormat(di->T("%d ms"));
+diff --git a/UI/DisplayLayoutScreen.cpp b/UI/DisplayLayoutScreen.cpp
+index 2752605..74b5d23 100644
+--- a/UI/DisplayLayoutScreen.cpp
++++ b/UI/DisplayLayoutScreen.cpp
+@@ -386,41 +386,46 @@ void DisplayLayoutScreen::CreateViews() {
+ 			overlayIds.push_back(config.sOverlay);
+ 		}
+ 
+-		ChoiceGroup *overlayGroup = leftColumn->Add(new ChoiceGroup());
+-		if (overlayIds.size() > 1) {
+-			auto overlayChoice = overlayGroup->Add(new PopupMultiChoiceDynamic(&config.sOverlay, gr->T("Overlay"), overlayNames, I18NCat::NONE, screenManager(), &overlayIds));
+-			overlayChoice->OnChoice.Add([](UI::EventParams &e) {
+-				// e.b is set if the value actually changed. Re-picking the current one shouldn't
+-				// cause a reload, since that glitches the audio of a game running in the background.
+-				if (!e.b)
+-					return;
+-				// The game rect may have moved, which matters for post shaders that run at output resolution.
+-				NotifyPostChanges();
+-			});
+-		}
+-
+-		// Just pick any PNG: it's copied into the overlays folder and everything is auto-detected.
+-		Choice *browseOverlay = overlayGroup->Add(new Choice(gr->T("Load overlay image...")));
+-		const DeviceOrientation orientation = GetDeviceOrientation();
+-		browseOverlay->OnClick.Add([this, orientation](UI::EventParams &) {
+-			auto gr = GetI18NCategory(I18NCat::GRAPHICS);
+-			const Path savePath = GetSysDirectory(DIRECTORY_CUSTOM_OVERLAYS) / "imported.png";
+-			System_BrowseForImage(GetRequesterToken(), gr->T("Load overlay image..."), savePath, [this, orientation, savePath](std::string_view value, int converted) {
+-				// If the platform converted the image, it's been saved to savePath already.
+-				const Path source = converted == 1 ? savePath : Path(value);
+-				std::string id;
+-				if (!source.empty() && ImportOverlayImage(source, &id)) {
+-					if (converted == 1)
+-						File::Delete(savePath);
+-					g_Config.GetDisplayLayoutConfig(orientation).sOverlay = id;
++		const bool canBrowseImage = System_GetPropertyBool(SYSPROP_HAS_IMAGE_BROWSER) || System_GetPropertyBool(SYSPROP_HAS_FILE_BROWSER);
++		if (overlayIds.size() > 1 || canBrowseImage) {
++			ChoiceGroup *overlayGroup = leftColumn->Add(new ChoiceGroup());
++			if (overlayIds.size() > 1) {
++				auto overlayChoice = overlayGroup->Add(new PopupMultiChoiceDynamic(&config.sOverlay, gr->T("Overlay"), overlayNames, I18NCat::NONE, screenManager(), &overlayIds));
++				overlayChoice->OnChoice.Add([](UI::EventParams &e) {
++					// e.b is set if the value actually changed. Re-picking the current one shouldn't
++					// cause a reload, since that glitches the audio of a game running in the background.
++					if (!e.b)
++						return;
++					// The game rect may have moved, which matters for post shaders that run at output resolution.
+ 					NotifyPostChanges();
+-					RecreateViews();
+-				} else if (!value.empty() || converted == 1) {
++				});
++			}
++
++			if (canBrowseImage) {
++				// Just pick any PNG: it's copied into the overlays folder and everything is auto-detected.
++				Choice *browseOverlay = overlayGroup->Add(new Choice(gr->T("Load overlay image...")));
++				const DeviceOrientation orientation = GetDeviceOrientation();
++				browseOverlay->OnClick.Add([this, orientation](UI::EventParams &) {
+ 					auto gr = GetI18NCategory(I18NCat::GRAPHICS);
+-					g_OSD.Show(OSDType::MESSAGE_ERROR, gr->T("Overlay images must be PNG files"));
+-				}
+-			});
+-		});
++					const Path savePath = GetSysDirectory(DIRECTORY_CUSTOM_OVERLAYS) / "imported.png";
++					System_BrowseForImage(GetRequesterToken(), gr->T("Load overlay image..."), savePath, [this, orientation, savePath](std::string_view value, int converted) {
++						// If the platform converted the image, it's been saved to savePath already.
++						const Path source = converted == 1 ? savePath : Path(value);
++						std::string id;
++						if (!source.empty() && ImportOverlayImage(source, &id)) {
++							if (converted == 1)
++								File::Delete(savePath);
++							g_Config.GetDisplayLayoutConfig(orientation).sOverlay = id;
++							NotifyPostChanges();
++							RecreateViews();
++						} else if (!value.empty() || converted == 1) {
++							auto gr = GetI18NCategory(I18NCat::GRAPHICS);
++							g_OSD.Show(OSDType::MESSAGE_ERROR, gr->T("Overlay images must be PNG files"));
++						}
++					});
++				});
++			}
++		}
+ 	}
+ 
+ 	Draw::DrawContext *draw = screenManager()->getDrawContext();
+diff --git a/ext/portable-file-dialogs/portable-file-dialogs.h b/ext/portable-file-dialogs/portable-file-dialogs.h
+index 1fc79a2..06513d8 100644
+--- a/ext/portable-file-dialogs/portable-file-dialogs.h
++++ b/ext/portable-file-dialogs/portable-file-dialogs.h
+@@ -794,7 +794,7 @@ inline void internal::executor::start_process(std::vector<std::string> const &co
+         args.push_back(nullptr); // null-terminate argv[]
+ 
+         execvp(args[0], args.data());
+-        exit(1);
++        _exit(1);
+     }
+ 
+     close(in[1]);

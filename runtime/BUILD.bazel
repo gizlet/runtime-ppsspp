@@ -54,6 +54,8 @@ ppsspp_build(
         "//patches:reinterpret_skip_copy_back.patch",
         "//patches:self_texture_share_copy.patch",
         "//patches:vulkan_disable_msaa_no_rp2.patch",
+        "//patches:host0_writable_overlay.patch",
+        "//patches:sdl_no_desktop_dialogs.patch",
     ],
     ppsspp_src = "@ppsspp_src//file",
     sdl3_bundle = ":sdl3",

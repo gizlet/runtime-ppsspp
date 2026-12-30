@@ -145,6 +145,43 @@ for mode in --cpu=jit --cpu=ir; do
     done
 done
 
+# Verify read-only host0: mounts OverlayFileSystem under <memstick>/PSP/HOST0 without EROFS log spam.
+RO_TESTS=/tmp/smoke-pspautotests-ro
+RO_MEMSTICK=/tmp/smoke-ro-memstick
+rm -rf "$RO_TESTS" "$RO_MEMSTICK"
+mkdir -p "$RO_TESTS" "$RO_MEMSTICK"
+if mount --bind "$TESTS_DIR" "$RO_TESTS" && mount -o remount,ro,bind "$RO_TESTS"; then
+    ro_rc=0
+    qemu-aarch64 -cpu cortex-a35 -E LD_LIBRARY_PATH="$MOCK_RT1/lib" "$HL_WORK/PPSSPPHeadless" \
+        --cpu=jit --memstick="$RO_MEMSTICK" --root "$RO_TESTS/" --compare --timeout=120 --graphics=null \
+        "$RO_TESTS/tests/cpu/cpu_alu/cpu_alu.prx" > /tmp/hl-ro.log 2>&1 || ro_rc=$?
+    umount "$RO_TESTS" || true
+    if [ "$ro_rc" -ne 0 ]; then
+        cat /tmp/hl-ro.log >&2
+        echo "FAIL: read-only host0: pspautotests cpu_alu failed (rc=$ro_rc)" >&2
+        exit 1
+    fi
+    grep -q 'passed' /tmp/hl-ro.log || {
+        cat /tmp/hl-ro.log >&2
+        echo "FAIL: read-only host0: pspautotests cpu_alu did not print passed" >&2
+        exit 1
+    }
+    if grep -qE 'CreateEmptyFile: failed to create|Read-only file system' /tmp/hl-ro.log; then
+        cat /tmp/hl-ro.log >&2
+        echo "FAIL: read-only host0: emitted EROFS write errors" >&2
+        exit 1
+    fi
+    [ -d "$RO_MEMSTICK/PSP/HOST0" ] || {
+        cat /tmp/hl-ro.log >&2
+        echo "FAIL: read-only host0: did not create $RO_MEMSTICK/PSP/HOST0 overlay directory" >&2
+        exit 1
+    }
+    echo "  PASS: read-only host0: OverlayFileSystem mount & zero EROFS probe errors"
+else
+    echo "FAIL: unable to bind-mount read-only host0 test directory" >&2
+    exit 1
+fi
+
 echo "=== [4/4] Test bin/launch run --dir --entry --save, Memory Stick isolation, input resolve, and signals ==="
 if [ -n "$CFG_TEST_BIN" ] && [ -x "$CFG_TEST_BIN" ]; then
     "$CFG_TEST_BIN"

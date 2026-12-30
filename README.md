@@ -48,6 +48,8 @@ The build and the smoke test reject any library Runtime 1 already provides (incl
 It applies these patches onto pinned PPSSPP `v2.0` (`patches/`):
 
 - Use the Gizlet Sans fonts from `GIZLET_FONT_DIR` (Runtime 1) as text fallbacks, and map the controller Guide button to nothing so Fn stays with Gizlet OS.
+- Mount a copy-on-write `OverlayFileSystem` on read-only `host0:` directories (`patches/host0_writable_overlay.patch`), redirecting writes to `<memstick>/PSP/HOST0` with plain `.wh.*` whiteout markers so directory-based PSP homebrew can save configs/progress while `/game` stays strictly read-only.
+- Disable desktop-only file/folder/image dialogs and `xdg-open` helpers on non-X11/Wayland Linux sessions (`patches/sdl_no_desktop_dialogs.patch`), fix `portable-file-dialogs` calling `exit(1)` instead of `_exit(1)` after `fork()` in a multi-threaded process, and gate missing UI browse/editor actions so KMSDRM sessions never freeze on CWCheat Browse or PSP Firmware (XMB).
 - Enable Vulkan direct-to-display on SDL3 KMSDRM via `VK_KHR_display` and `VK_EXT_acquire_drm_display` (`patches/vulkan_display_kmsdrm.patch`), using `dlopen` for `libvulkan.so.1` and Runtime 1 ICDs via `VK_DRIVER_FILES` with zero `libvulkan`/`libdrm` `DT_NEEDED`.
 - Upstream PPSSPP 2.0.1 / 2.0.2 Mali/OpenGL ES, Vulkan and low-core ARM performance and rendering fixes:
   - Skip fragment shader depth clamp (`gl_FragDepth`) on skinned draws when hardware depth clamp is unavailable (PPSSPP #23384 / `f1be663a`) and on flat draws at the depth limits when clip-space Z is `[0, W]` (PPSSPP #23413 / `6045e258`).
