@@ -360,6 +360,7 @@ int main() {
     assert(File::WriteStringToFile(false, "secret_old", lower / "OldDir/secret.bin"));
     assert(File::WriteStringToFile(false, "secret_nested", lower / "OldNested/secret.bin"));
     assert(File::WriteStringToFile(false, "rename_payload", lower / "rename_me.dat"));
+    assert(File::WriteStringToFile(false, "cant_read_me", lower / "unreadable.dat"));
     assert(File::WriteStringToFile(false, "merge_lower", lower / "MergeDir/lower.txt"));
     assert(File::WriteStringToFile(false, "nested_payload", lower / "LowerCaseDir/nested/item.txt"));
 
@@ -369,6 +370,7 @@ int main() {
     chmod((lower / "OldDir/secret.bin").c_str(), 0444);
     chmod((lower / "OldNested/secret.bin").c_str(), 0444);
     chmod((lower / "rename_me.dat").c_str(), 0444);
+    chmod((lower / "unreadable.dat").c_str(), 0000);
     chmod((lower / "MergeDir/lower.txt").c_str(), 0444);
     chmod((lower / "LowerCaseDir/nested/item.txt").c_str(), 0444);
     chmod((lower / "Data").c_str(), 0555);
@@ -483,12 +485,38 @@ int main() {
         assert(ReadHostFile(lower / "rename_me.dat") == "rename_payload");
 
         WriteAll(fs, "MergeDir/upper.txt", "merge_upper");
+        // Keep an upper file handle open across a directory move; writes must land in MovedDir.
+        int openInDir = fs.OpenFile("MergeDir/open_save.dat", (FileAccess)(FILEACCESS_READ | FILEACCESS_WRITE | FILEACCESS_CREATE | FILEACCESS_TRUNCATE));
+        assert(openInDir > 0);
+        assert(fs.WriteFile((u32)openInDir, (const u8 *)"PART1_", 6) == 6);
         assert(fs.MoveFileToPath("MergeDir", "MovedDir") == 0);
+        assert(fs.WriteFile((u32)openInDir, (const u8 *)"PART2", 5) == 5);
+        fs.CloseFile((u32)openInDir);
         assert(!fs.GetFileInfo("MergeDir").exists);
         assert(!fs.GetFileInfo("MergeDir/lower.txt").exists);
         assert(ReadAll(fs, "MovedDir/lower.txt") == "merge_lower");
         assert(ReadAll(fs, "MovedDir/upper.txt") == "merge_upper");
+        assert(ReadAll(fs, "MovedDir/open_save.dat") == "PART1_PART2");
         assert(fs.MoveFileToPath("MovedDir", "MovedDir/sub") < 0);
+
+        // Failed copy during rename over an existing upper save must preserve the destination.
+        WriteAll(fs, "precious.sav", "PRECIOUS_SAVE");
+        bool droppedToNobody = false;
+        if (geteuid() == 0) {
+            chmod(root.c_str(), 0755);
+            assert(chown(upper.c_str(), 65534, 65534) == 0);
+            assert(chown((upper / "precious.sav").c_str(), 65534, 65534) == 0);
+            assert(seteuid(65534) == 0);
+            droppedToNobody = true;
+        }
+        assert(fs.MoveFileToPath("unreadable.dat", "precious.sav") < 0);
+        if (droppedToNobody) {
+            assert(seteuid(0) == 0);
+            assert(chown(upper.c_str(), 0, 0) == 0);
+            assert(chown((upper / "precious.sav").c_str(), 0, 0) == 0);
+        }
+        assert(ReadAll(fs, "precious.sav") == "PRECIOUS_SAVE");
+        assert(fs.GetFileInfo("unreadable.dat").exists);
 
         assert(fs.MoveFileToPath("LowerCaseDir", "LOWERCASEDIR") == 0);
         assert(ReadAll(fs, "LOWERCASEDIR/nested/item.txt") == "nested_payload");
@@ -553,6 +581,7 @@ int main() {
     }
 
     chmod(lower.c_str(), 0755);
+    chmod((lower / "unreadable.dat").c_str(), 0644);
     chmod((lower / "Data").c_str(), 0755);
     chmod((lower / "OldDir").c_str(), 0755);
     chmod((lower / "OldNested").c_str(), 0755);

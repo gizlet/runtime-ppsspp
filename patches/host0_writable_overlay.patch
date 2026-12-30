@@ -16,10 +16,10 @@ index 9e663f0..82e412c 100644
  	Font/PGF.cpp
 diff --git a/Core/FileSystems/OverlayFileSystem.cpp b/Core/FileSystems/OverlayFileSystem.cpp
 new file mode 100644
-index 0000000..2be3604
+index 0000000..a072d3c
 --- /dev/null
 +++ b/Core/FileSystems/OverlayFileSystem.cpp
-@@ -0,0 +1,1259 @@
+@@ -0,0 +1,1279 @@
 +// Copyright (c) 2026- PPSSPP Project / Gizlet OS Contributors.
 +
 +// This program is free software: you can redistribute it and/or modify
@@ -37,6 +37,7 @@ index 0000000..2be3604
 +#include "ppsspp_config.h"
 +
 +#include <algorithm>
++#include <atomic>
 +#include <cctype>
 +#include <ctime>
 +#include <limits>
@@ -60,7 +61,9 @@ index 0000000..2be3604
 +constexpr const char *kWhiteoutPrefix = ".wh.";
 +constexpr size_t kWhiteoutPrefixLen = 4;
 +constexpr const char *kOpaqueMarker = ".wh..wh..opq";
++constexpr const char *kTempPrefix = ".wh..tmp.";
 +constexpr int kMaxCopyDepth = 64;
++std::atomic<uint64_t> g_copySeq{0};
 +
 +std::string AsciiLower(std::string_view s) {
 +	std::string out;
@@ -71,8 +74,12 @@ index 0000000..2be3604
 +	return out;
 +}
 +
-+bool IsWhiteoutName(std::string_view name) {
++bool IsOverlayMetaName(std::string_view name) {
 +	return startsWithNoCase(name, kWhiteoutPrefix);
++}
++
++bool IsWhiteoutEntry(std::string_view name) {
++	return IsOverlayMetaName(name) && !equalsNoCase(name, kOpaqueMarker) && !startsWithNoCase(name, kTempPrefix);
 +}
 +
 +std::string JoinRel(const std::string &parent, const std::string &leaf) {
@@ -230,7 +237,7 @@ index 0000000..2be3604
 +				// Ignore current-dir segments.
 +			} else if (seg == "..") {
 +				return false;
-+			} else if (IsWhiteoutName(seg)) {
++			} else if (IsOverlayMetaName(seg)) {
 +				return false;
 +			} else {
 +				parts.push_back(std::move(seg));
@@ -313,7 +320,7 @@ index 0000000..2be3604
 +		std::vector<File::FileInfo> files;
 +		if (File::GetFilesInDir(dirPath, &files, nullptr, File::GETFILES_GETHIDDEN)) {
 +			for (const File::FileInfo &f : files) {
-+				if (!f.isDirectory && IsWhiteoutName(f.name) && f.name != kOpaqueMarker &&
++				if (!f.isDirectory && IsWhiteoutEntry(f.name) &&
 +					equalsNoCase(std::string_view(f.name).substr(kWhiteoutPrefixLen), leaf)) {
 +					if (outWhPath) {
 +						*outWhPath = f.fullName;
@@ -462,11 +469,17 @@ index 0000000..2be3604
 +	const std::string dstRel = JoinRel(upperParentRel, leaf);
 +	const Path src = lowerPath_ / lowerRel;
 +	const Path dst = upperPath_ / dstRel;
-+	if (!File::Copy(src, dst)) {
-+		File::Delete(dst, true);
++	const uint64_t seq = g_copySeq.fetch_add(1, std::memory_order_relaxed) + 1;
++	const Path tmp = PathInRoot(upperPath_, upperParentRel) / (std::string(kTempPrefix) + std::to_string(seq) + "." + leaf);
++	if (!File::Copy(src, tmp)) {
++		File::Delete(tmp, true);
 +		return false;
 +	}
-+	File::SetFileWritable(dst, true);
++	File::SetFileWritable(tmp, true);
++	if (!File::Rename(tmp, dst)) {
++		File::Delete(tmp, true);
++		return false;
++	}
 +	ClearWhiteoutInUpper(upperParentRel, leaf);
 +	if (outUpperRel) {
 +		*outUpperRel = dstRel;
@@ -474,104 +487,97 @@ index 0000000..2be3604
 +	return true;
 +}
 +
-+bool OverlayFileSystem::CopyMergedDirTreeToUpper(const std::string &srcRel, const std::string &dstRel, int depth) const {
++bool OverlayFileSystem::MaterializeLowerIntoUpper(const std::string &srcRel, const std::string &upperDirRel, int depth) const {
 +	if (depth > kMaxCopyDepth) {
 +		return false;
 +	}
-+
-+	// Snapshot the source directory's upper/lower views BEFORE creating dstRel or
-+	// marking it opaque so case-only renames of lower directories (e.g. sub -> SUB)
-+	// do not prematurely hide their own lower children.
-+	std::string uSrcRel, lSrcRel;
-+	File::FileInfo uSrcInfo, lSrcInfo;
-+	const bool inUpper = ResolveInRoot(upperPath_, upperFlags_, srcRel, &uSrcRel, &uSrcInfo) && uSrcInfo.isDirectory;
-+	const bool opaque = inUpper && File::Exists(PathInRoot(upperPath_, uSrcRel) / kOpaqueMarker);
-+	const bool inLower = !opaque && !IsLowerHidden(srcRel) &&
-+		ResolveInRoot(lowerPath_, lowerFlags_, srcRel, &lSrcRel, &lSrcInfo) && lSrcInfo.isDirectory;
-+
-+	std::vector<File::FileInfo> uFiles;
-+	std::vector<File::FileInfo> lFiles;
-+	if (inUpper) {
-+		File::GetFilesInDir(PathInRoot(upperPath_, uSrcRel), &uFiles, nullptr, File::GETFILES_GETHIDDEN);
++	if (File::Exists(PathInRoot(upperPath_, upperDirRel) / kOpaqueMarker)) {
++		return true;
 +	}
-+	if (inLower) {
-+		File::GetFilesInDir(PathInRoot(lowerPath_, lSrcRel), &lFiles, nullptr, File::GETFILES_GETHIDDEN);
++	if (IsLowerHidden(srcRel)) {
++		return true;
 +	}
 +
-+	std::string dstParent, dstLeaf;
-+	SplitParentAndLeaf(dstRel, &dstParent, &dstLeaf);
-+	ClearWhiteoutInUpper(dstParent, dstLeaf);
-+
-+	std::string uDstRel;
-+	if (!EnsureUpperDir(dstRel, &uDstRel)) {
-+		return false;
++	std::string lSrcRel;
++	File::FileInfo lSrcInfo;
++	if (!ResolveInRoot(lowerPath_, lowerFlags_, srcRel, &lSrcRel, &lSrcInfo) || !lSrcInfo.isDirectory) {
++		return true;
 +	}
 +
 +	std::unordered_set<std::string> whitedOut;
-+	std::unordered_set<std::string> seenUpper;
-+
-+	if (inUpper) {
-+		for (const File::FileInfo &f : uFiles) {
-+			if (IsWhiteoutName(f.name)) {
-+				if (f.name != kOpaqueMarker) {
++	std::unordered_set<std::string> upperFiles;
++	std::map<std::string, std::string> upperDirs;
++	std::vector<File::FileInfo> uEntries;
++	if (File::GetFilesInDir(PathInRoot(upperPath_, upperDirRel), &uEntries, nullptr, File::GETFILES_GETHIDDEN)) {
++		for (const File::FileInfo &f : uEntries) {
++			if (IsOverlayMetaName(f.name)) {
++				if (IsWhiteoutEntry(f.name)) {
 +					whitedOut.insert(AsciiLower(std::string_view(f.name).substr(kWhiteoutPrefixLen)));
 +				}
 +				continue;
 +			}
-+			seenUpper.insert(AsciiLower(f.name));
-+			const std::string childSrc = JoinRel(srcRel, f.name);
-+			const std::string childDst = JoinRel(uDstRel, f.name);
-+			if (f.isDirectory) {
-+				if (!CopyMergedDirTreeToUpper(childSrc, childDst, depth + 1)) {
-+					return false;
-+				}
-+			} else {
-+				const Path dstFile = upperPath_ / childDst;
-+				if (!File::Copy(f.fullName, dstFile)) {
-+					File::Delete(dstFile, true);
-+					return false;
-+				}
-+				File::SetFileWritable(dstFile, true);
-+			}
-+		}
-+	}
-+
-+	if (inLower) {
-+		for (const File::FileInfo &f : lFiles) {
-+			if (IsWhiteoutName(f.name)) {
-+				continue;
-+			}
 +			const std::string key = AsciiLower(f.name);
-+			if (whitedOut.count(key) || seenUpper.count(key)) {
-+				continue;
-+			}
-+			const std::string childSrc = JoinRel(srcRel, f.name);
-+			const std::string childDst = JoinRel(uDstRel, f.name);
 +			if (f.isDirectory) {
-+				if (!CopyMergedDirTreeToUpper(childSrc, childDst, depth + 1)) {
-+					return false;
-+				}
++				upperDirs[key] = f.name;
 +			} else {
-+				const Path dstFile = upperPath_ / childDst;
-+				if (!File::Copy(f.fullName, dstFile)) {
-+					File::Delete(dstFile, true);
-+					return false;
-+				}
-+				File::SetFileWritable(dstFile, true);
++				upperFiles.insert(key);
 +			}
 +		}
 +	}
 +
-+	// Mark opaque AFTER copying children so lower descendants remain readable during
-+	// case-only renames while unrelated lower children cannot leak in afterward.
-+	File::FileInfo lowerDstInfo;
-+	if (ResolveInRoot(lowerPath_, lowerFlags_, dstRel, nullptr, &lowerDstInfo) && lowerDstInfo.isDirectory) {
-+		if (!File::CreateEmptyFile(PathInRoot(upperPath_, uDstRel) / kOpaqueMarker)) {
-+			return false;
++	std::vector<File::FileInfo> lEntries;
++	if (!File::GetFilesInDir(PathInRoot(lowerPath_, lSrcRel), &lEntries, nullptr, File::GETFILES_GETHIDDEN)) {
++		return true;
++	}
++
++	for (const File::FileInfo &f : lEntries) {
++		if (IsOverlayMetaName(f.name)) {
++			continue;
++		}
++		const std::string key = AsciiLower(f.name);
++		if (whitedOut.count(key) || upperFiles.count(key)) {
++			continue;
++		}
++		const std::string childSrcRel = JoinRel(srcRel, f.name);
++		if (f.isDirectory) {
++			std::string childUpperName;
++			auto it = upperDirs.find(key);
++			if (it != upperDirs.end()) {
++				childUpperName = it->second;
++			} else {
++				childUpperName = f.name;
++				if (!File::CreateFullPath(upperPath_ / JoinRel(upperDirRel, childUpperName))) {
++					return false;
++				}
++			}
++			if (!MaterializeLowerIntoUpper(childSrcRel, JoinRel(upperDirRel, childUpperName), depth + 1)) {
++				return false;
++			}
++		} else {
++			if (upperDirs.count(key)) {
++				continue;
++			}
++			if (!CopyUpFile(JoinRel(lSrcRel, f.name), upperDirRel, f.name, nullptr)) {
++				return false;
++			}
 +		}
 +	}
 +
 +	return true;
++}
++
++void OverlayFileSystem::UpdateOpenEntryPaths(const std::string &fromRel, const std::string &toRel, bool isDir) {
++	const std::string prefix = fromRel + "/";
++	for (auto &kv : entries_) {
++		std::string &guest = kv.second.guestFilename;
++		if (!isDir) {
++			if (equalsNoCase(guest, fromRel)) {
++				guest = toRel;
++			}
++		} else if (startsWithNoCase(guest, prefix)) {
++			guest = toRel + guest.substr(fromRel.size());
++		}
++	}
 +}
 +
 +void OverlayFileSystem::ResolveShortNames(std::string &path) {
@@ -886,8 +892,8 @@ index 0000000..2be3604
 +				navEntries.push_back(std::move(f));
 +				continue;
 +			}
-+			if (IsWhiteoutName(f.name)) {
-+				if (f.name != kOpaqueMarker) {
++			if (IsOverlayMetaName(f.name)) {
++				if (IsWhiteoutEntry(f.name)) {
 +					whitedOut.insert(AsciiLower(std::string_view(f.name).substr(kWhiteoutPrefixLen)));
 +				}
 +				continue;
@@ -907,7 +913,7 @@ index 0000000..2be3604
 +				}
 +				continue;
 +			}
-+			if (IsWhiteoutName(f.name)) {
++			if (IsOverlayMetaName(f.name)) {
 +				continue;
 +			}
 +			const std::string key = AsciiLower(f.name);
@@ -1147,21 +1153,32 @@ index 0000000..2be3604
 +
 +	bool ok = false;
 +	if (fromIsDir) {
-+		if (sameCaseInsensitive && fromInUpper) {
-+			ok = (uFromRel == dstUpperRel) || File::Rename(upperPath_ / uFromRel, upperPath_ / dstUpperRel);
-+		} else if (CopyMergedDirTreeToUpper(fromRel, dstUpperRel, 0)) {
-+			ok = true;
-+			if (fromInUpper && !equalsNoCase(uFromRel, dstUpperRel)) {
-+				File::DeleteDirRecursively(upperPath_ / uFromRel);
-+			}
-+			if (fromInLowerUnderNonOpaque && !sameCaseInsensitive) {
-+				CreateWhiteoutInUpper(fromParent, fromLeaf);
++		// Materialize missing lower entries into upper in-place, then rename the upper
++		// directory so any open file handles inside it retain their inode identity.
++		std::string srcUpperDir = uFromRel;
++		bool prepared = fromInUpper || EnsureUpperDir(fromRel, &srcUpperDir);
++		if (prepared && MaterializeLowerIntoUpper(fromRel, srcUpperDir, 0)) {
++			ok = (srcUpperDir == dstUpperRel) || File::Rename(upperPath_ / srcUpperDir, upperPath_ / dstUpperRel);
++			if (ok) {
++				ClearWhiteoutInUpper(uToParent, toLeaf);
++				// If lower has a directory at dstRel, mark the moved directory opaque so
++				// unrelated lower children cannot leak into it.
++				File::FileInfo lowerDstInfo;
++				if (ResolveInRoot(lowerPath_, lowerFlags_, dstUpperRel, nullptr, &lowerDstInfo) && lowerDstInfo.isDirectory) {
++					File::CreateEmptyFile(PathInRoot(upperPath_, dstUpperRel) / kOpaqueMarker);
++				}
++				if (fromInLowerUnderNonOpaque && !sameCaseInsensitive) {
++					CreateWhiteoutInUpper(fromParent, fromLeaf);
++				}
++				UpdateOpenEntryPaths(fromRel, toRel, true);
 +			}
 +		}
 +	} else {
-+		ClearWhiteoutInUpper(uToParent, toLeaf);
 +		if (fromInUpper) {
 +			ok = File::Rename(upperPath_ / uFromRel, upperPath_ / dstUpperRel);
++			if (ok) {
++				ClearWhiteoutInUpper(uToParent, toLeaf);
++			}
 +		} else {
 +			ok = CopyUpFile(lFromRel, uToParent, toLeaf, nullptr);
 +		}
@@ -1170,6 +1187,9 @@ index 0000000..2be3604
 +		}
 +		if (ok && fromInLowerUnderNonOpaque && !sameCaseInsensitive) {
 +			CreateWhiteoutInUpper(fromParent, fromLeaf);
++		}
++		if (ok) {
++			UpdateOpenEntryPaths(fromRel, toRel, false);
 +		}
 +	}
 +
@@ -1281,10 +1301,10 @@ index 0000000..2be3604
 +}
 diff --git a/Core/FileSystems/OverlayFileSystem.h b/Core/FileSystems/OverlayFileSystem.h
 new file mode 100644
-index 0000000..05cf8ea
+index 0000000..4d8470a
 --- /dev/null
 +++ b/Core/FileSystems/OverlayFileSystem.h
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,106 @@
 +// Copyright (c) 2026- PPSSPP Project / Gizlet OS Contributors.
 +
 +// This program is free software: you can redistribute it and/or modify
@@ -1378,7 +1398,8 @@ index 0000000..05cf8ea
 +	void ClearWhiteoutInUpper(const std::string &parentRel, const std::string &leaf) const;
 +	bool CreateWhiteoutInUpper(const std::string &parentRel, const std::string &leaf) const;
 +	bool CopyUpFile(const std::string &lowerRel, const std::string &upperParentRel, const std::string &leaf, std::string *outUpperRel) const;
-+	bool CopyMergedDirTreeToUpper(const std::string &srcRel, const std::string &dstRel, int depth) const;
++	bool MaterializeLowerIntoUpper(const std::string &srcRel, const std::string &upperDirRel, int depth) const;
++	void UpdateOpenEntryPaths(const std::string &fromRel, const std::string &toRel, bool isDir);
 +	bool OpenHandleInternal(const std::string &rel, FileAccess pspAccess, DirectoryFileHandle *outHandle, u32 *errOut) const;
 +	void ResolveShortNames(std::string &path);
 +
