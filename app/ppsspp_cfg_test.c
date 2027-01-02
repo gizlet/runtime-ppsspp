@@ -592,6 +592,179 @@ int main(void) {
     assert_contains(h700_ini, "AutoFrameSkip = True\n");
     free(h700_ini);
 
+    /* 10h. RK3566 DT compatible matches rockchip,rk3566.ini, migrates default.ini:1 saves
+       losslessly, preserves user edits & FrameSkip pair, and keeps post-migration reverts. */
+    snprintf(pfile, sizeof(pfile), "%s/rockchip,rk3566.ini", prof_dir);
+    pf = fopen(pfile, "wb");
+    assert(pf != NULL);
+    fputs("[GizletProfile]\nRevision = 2\n\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\n"
+          "InternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\n"
+          "BloomHack = 2\nDepthRasterMode = 1\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
+    assert(fclose(pf) == 0);
+
+    const char dt_rk3566[] = "anbernic,rg353v\0rockchip,rk3566\0";
+    char save_rk3566_fresh[512];
+    snprintf(save_rk3566_fresh, sizeof(save_rk3566_fresh), "%s/save_rk3566_fresh", dir);
+    assert(mkdir(save_rk3566_fresh, 0755) == 0);
+    assert(ppsspp_apply_save_config_with_profiles(save_rk3566_fresh, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_rk3566, sizeof(dt_rk3566),
+                                                  matched, sizeof(matched)) == 0);
+    assert(strcmp(matched, "rockchip,rk3566.ini") == 0);
+    char rk3566_ini_path[640];
+    char rk3566_stamp_path[640];
+    snprintf(rk3566_ini_path, sizeof(rk3566_ini_path), "%s/PSP/SYSTEM/ppsspp.ini", save_rk3566_fresh);
+    snprintf(rk3566_stamp_path, sizeof(rk3566_stamp_path), "%s/PSP/SYSTEM/.gizlet-profile", save_rk3566_fresh);
+    char *rk3566_ini = read_entire_file(rk3566_ini_path);
+    assert_contains(rk3566_ini, "GraphicsBackend = 0 (OPENGL)\n");
+    assert_contains(rk3566_ini, "InternalResolution = 1\n");
+    assert_contains(rk3566_ini, "AnisotropyLevel = 0\n");
+    assert_contains(rk3566_ini, "VerticalSync = False\n");
+    assert_contains(rk3566_ini, "BloomHack = 2\n");
+    assert_contains(rk3566_ini, "DepthRasterMode = 1\n");
+    assert_contains(rk3566_ini, "FrameSkip = 1\n");
+    assert_contains(rk3566_ini, "AutoFrameSkip = True\n");
+    free(rk3566_ini);
+    char *rk3566_stamp = read_entire_file(rk3566_stamp_path);
+    assert(strcmp(rk3566_stamp, "rockchip,rk3566.ini:2\n") == 0);
+    free(rk3566_stamp);
+
+    /* Existing RK3566 save previously stamped default.ini:1 with all 6 untouched defaults. */
+    char save_rk3566_mig[512];
+    snprintf(save_rk3566_mig, sizeof(save_rk3566_mig), "%s/save_rk3566_mig", dir);
+    char rk3566_mig_sys[600];
+    snprintf(rk3566_mig_sys, sizeof(rk3566_mig_sys), "%s/PSP", save_rk3566_mig);
+    assert(mkdir(save_rk3566_mig, 0755) == 0);
+    assert(mkdir(rk3566_mig_sys, 0755) == 0);
+    snprintf(rk3566_mig_sys, sizeof(rk3566_mig_sys), "%s/PSP/SYSTEM", save_rk3566_mig);
+    assert(mkdir(rk3566_mig_sys, 0755) == 0);
+    snprintf(rk3566_ini_path, sizeof(rk3566_ini_path), "%s/ppsspp.ini", rk3566_mig_sys);
+    snprintf(rk3566_stamp_path, sizeof(rk3566_stamp_path), "%s/.gizlet-profile", rk3566_mig_sys);
+    mf = fopen(rk3566_ini_path, "wb");
+    assert(mf != NULL);
+    fputs("[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\n"
+          "AnisotropyLevel = 4\nVerticalSync = True\nBloomHack = 0\n"
+          "DepthRasterMode = 0\nFrameSkip = 0\nAutoFrameSkip = False\n", mf);
+    assert(fclose(mf) == 0);
+    mf = fopen(rk3566_stamp_path, "wb");
+    assert(mf != NULL);
+    fputs("default.ini:1\n", mf);
+    assert(fclose(mf) == 0);
+
+    assert(ppsspp_apply_save_config_with_profiles(save_rk3566_mig, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_rk3566, sizeof(dt_rk3566),
+                                                  matched, sizeof(matched)) == 0);
+    assert(strcmp(matched, "rockchip,rk3566.ini") == 0);
+    rk3566_ini = read_entire_file(rk3566_ini_path);
+    assert_contains(rk3566_ini, "AnisotropyLevel = 0\n");
+    assert_contains(rk3566_ini, "VerticalSync = False\n");
+    assert_contains(rk3566_ini, "BloomHack = 2\n");
+    assert_contains(rk3566_ini, "DepthRasterMode = 1\n");
+    assert_contains(rk3566_ini, "FrameSkip = 1\n");
+    assert_contains(rk3566_ini, "AutoFrameSkip = True\n");
+    free(rk3566_ini);
+    rk3566_stamp = read_entire_file(rk3566_stamp_path);
+    assert(strcmp(rk3566_stamp, "rockchip,rk3566.ini:2\n") == 0);
+    free(rk3566_stamp);
+
+    /* User reverts VerticalSync & FrameSkip after migration -> must stick across relaunch. */
+    assert(ppsspp_set_ini_key(rk3566_ini_path, "Graphics", "VerticalSync", "True", 0) == 0);
+    assert(ppsspp_set_ini_key(rk3566_ini_path, "Graphics", "FrameSkip", "0", 0) == 0);
+    assert(ppsspp_apply_save_config_with_profiles(save_rk3566_mig, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_rk3566, sizeof(dt_rk3566),
+                                                  matched, sizeof(matched)) == 0);
+    rk3566_ini = read_entire_file(rk3566_ini_path);
+    assert_contains(rk3566_ini, "VerticalSync = True\n");
+    assert_contains(rk3566_ini, "FrameSkip = 0\n");
+    free(rk3566_ini);
+
+    /* Existing default.ini:1 RK3566 save with partial user customizations -> preserve custom keys. */
+    char save_rk3566_part[512];
+    snprintf(save_rk3566_part, sizeof(save_rk3566_part), "%s/save_rk3566_part", dir);
+    snprintf(rk3566_mig_sys, sizeof(rk3566_mig_sys), "%s/PSP", save_rk3566_part);
+    assert(mkdir(save_rk3566_part, 0755) == 0);
+    assert(mkdir(rk3566_mig_sys, 0755) == 0);
+    snprintf(rk3566_mig_sys, sizeof(rk3566_mig_sys), "%s/PSP/SYSTEM", save_rk3566_part);
+    assert(mkdir(rk3566_mig_sys, 0755) == 0);
+    snprintf(rk3566_ini_path, sizeof(rk3566_ini_path), "%s/ppsspp.ini", rk3566_mig_sys);
+    snprintf(rk3566_stamp_path, sizeof(rk3566_stamp_path), "%s/.gizlet-profile", rk3566_mig_sys);
+    mf = fopen(rk3566_ini_path, "wb");
+    assert(mf != NULL);
+    fputs("[Graphics]\nGraphicsBackend = 3 (VULKAN)\nInternalResolution = 2\n"
+          "AnisotropyLevel = 4\nVerticalSync = True\nBloomHack = 3\n"
+          "DepthRasterMode = 0\nFrameSkip = 2\nAutoFrameSkip = False\n", mf);
+    assert(fclose(mf) == 0);
+    mf = fopen(rk3566_stamp_path, "wb");
+    assert(mf != NULL);
+    fputs("default.ini:1\n", mf);
+    assert(fclose(mf) == 0);
+
+    assert(ppsspp_apply_save_config_with_profiles(save_rk3566_part, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_rk3566, sizeof(dt_rk3566),
+                                                  matched, sizeof(matched)) == 0);
+    rk3566_ini = read_entire_file(rk3566_ini_path);
+    assert_contains(rk3566_ini, "GraphicsBackend = 3 (VULKAN)\n");
+    assert_contains(rk3566_ini, "InternalResolution = 2\n");
+    assert_contains(rk3566_ini, "AnisotropyLevel = 0\n");
+    assert_contains(rk3566_ini, "VerticalSync = False\n");
+    assert_contains(rk3566_ini, "BloomHack = 3\n");
+    assert_contains(rk3566_ini, "DepthRasterMode = 1\n");
+    assert_contains(rk3566_ini, "FrameSkip = 2\n");
+    assert_contains(rk3566_ini, "AutoFrameSkip = False\n");
+    free(rk3566_ini);
+    rk3566_stamp = read_entire_file(rk3566_stamp_path);
+    assert(strcmp(rk3566_stamp, "rockchip,rk3566.ini:2\n") == 0);
+    free(rk3566_stamp);
+
+    /* 10i. Allwinner A133 DT compatible matches allwinner,sun50i-a133.ini and migrates default.ini:1. */
+    snprintf(pfile, sizeof(pfile), "%s/allwinner,sun50i-a133.ini", prof_dir);
+    pf = fopen(pfile, "wb");
+    assert(pf != NULL);
+    fputs("[GizletProfile]\nRevision = 2\n\n[Graphics]\nGraphicsBackend = 0 (OPENGL)\n"
+          "InternalResolution = 1\nAnisotropyLevel = 0\nVerticalSync = False\n"
+          "BloomHack = 2\nDepthRasterMode = 1\nFrameSkip = 1\nAutoFrameSkip = True\n", pf);
+    assert(fclose(pf) == 0);
+
+    const char dt_a133[] = "trimui,brick-pro\0allwinner,sun50i-a133\0allwinner,sun50i-a100\0";
+    char save_a133[512];
+    snprintf(save_a133, sizeof(save_a133), "%s/save_a133", dir);
+    char a133_sys[600];
+    snprintf(a133_sys, sizeof(a133_sys), "%s/PSP", save_a133);
+    assert(mkdir(save_a133, 0755) == 0);
+    assert(mkdir(a133_sys, 0755) == 0);
+    snprintf(a133_sys, sizeof(a133_sys), "%s/PSP/SYSTEM", save_a133);
+    assert(mkdir(a133_sys, 0755) == 0);
+    char a133_ini_path[640];
+    char a133_stamp_path[640];
+    snprintf(a133_ini_path, sizeof(a133_ini_path), "%s/ppsspp.ini", a133_sys);
+    snprintf(a133_stamp_path, sizeof(a133_stamp_path), "%s/.gizlet-profile", a133_sys);
+    mf = fopen(a133_ini_path, "wb");
+    assert(mf != NULL);
+    fputs("[Graphics]\nGraphicsBackend = 0 (OPENGL)\nInternalResolution = 1\n"
+          "AnisotropyLevel = 4\nVerticalSync = True\nBloomHack = 0\n"
+          "DepthRasterMode = 0\nFrameSkip = 0\nAutoFrameSkip = False\n", mf);
+    assert(fclose(mf) == 0);
+    mf = fopen(a133_stamp_path, "wb");
+    assert(mf != NULL);
+    fputs("default.ini:1\n", mf);
+    assert(fclose(mf) == 0);
+
+    assert(ppsspp_apply_save_config_with_profiles(save_a133, "/game/", "zh_CN", sh_default,
+                                                  prof_dir, dt_a133, sizeof(dt_a133),
+                                                  matched, sizeof(matched)) == 0);
+    assert(strcmp(matched, "allwinner,sun50i-a133.ini") == 0);
+    char *a133_ini = read_entire_file(a133_ini_path);
+    assert_contains(a133_ini, "GraphicsBackend = 0 (OPENGL)\n");
+    assert_contains(a133_ini, "AnisotropyLevel = 0\n");
+    assert_contains(a133_ini, "VerticalSync = False\n");
+    assert_contains(a133_ini, "BloomHack = 2\n");
+    assert_contains(a133_ini, "DepthRasterMode = 1\n");
+    assert_contains(a133_ini, "FrameSkip = 1\n");
+    assert_contains(a133_ini, "AutoFrameSkip = True\n");
+    free(a133_ini);
+    char *a133_stamp = read_entire_file(a133_stamp_path);
+    assert(strcmp(a133_stamp, "allwinner,sun50i-a133.ini:2\n") == 0);
+    free(a133_stamp);
+
     /* Cleanup temp directory */
     char cmd[600];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
