@@ -37,9 +37,11 @@ for req in \
     "$RT/usr/lib/ppsspp/assets/flash0/font/ltn0.pgf" \
     "$RT/usr/lib/ppsspp/assets/lang/zh_CN.ini" \
     "$RT/usr/share/gizlet-ppsspp/profiles/default.ini" \
+    "$RT/usr/share/gizlet-ppsspp/profiles/allwinner,sun50i-a133.ini" \
     "$RT/usr/share/gizlet-ppsspp/profiles/allwinner,sun50i-h700.ini" \
     "$RT/usr/share/gizlet-ppsspp/profiles/rockchip,rk3326.ini" \
     "$RT/usr/share/gizlet-ppsspp/profiles/rockchip,px30.ini" \
+    "$RT/usr/share/gizlet-ppsspp/profiles/rockchip,rk3566.ini" \
     "$RT/usr/share/doc/ppsspp/copyright" \
     "$RT/usr/share/doc/sdl3-ttf/copyright"
 do
@@ -769,6 +771,151 @@ printf '%s\n' "$h700_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.is
     exit 1
 }
 echo "PASS: H700 profile selection (allwinner,sun50i-h700.ini:2)"
+
+# Verify RK3566 profile selection (rockchip,rk3566.ini) and default.ini:1 -> rockchip,rk3566.ini:2 upgrade.
+RK3566_SAVE=/tmp/fake-save-rk3566
+rm -rf "$RK3566_SAVE"
+mkdir -p "$RK3566_SAVE"
+rk3566_out=$(PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="anbernic,rg353v:rockchip,rk3566" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$RK3566_SAVE")
+printf '%s\n' "$rk3566_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso ld_ok=1 rt1_ok=1 game_ro=1 profile=rockchip,rk3566.ini' || {
+    echo "FAIL: unexpected RK3566 dry-run output: $rk3566_out" >&2
+    exit 1
+}
+for kv in \
+    'GraphicsBackend = 0 (OPENGL)' \
+    'InternalResolution = 1' \
+    'AnisotropyLevel = 0' \
+    'VerticalSync = False' \
+    'BloomHack = 2' \
+    'DepthRasterMode = 1' \
+    'FrameSkip = 1' \
+    'AutoFrameSkip = True'
+do
+    grep -Fxq "$kv" "$RK3566_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+        echo "FAIL: missing RK3566 profile key '$kv' in ppsspp.ini" >&2
+        cat "$RK3566_SAVE/PSP/SYSTEM/ppsspp.ini" >&2
+        exit 1
+    }
+done
+[ "$(cat "$RK3566_SAVE/PSP/SYSTEM/.gizlet-profile")" = "rockchip,rk3566.ini:2" ] || {
+    echo "FAIL: unexpected RK3566 .gizlet-profile stamp" >&2
+    exit 1
+}
+
+RK3566_MIG_SAVE=/tmp/fake-save-rk3566-migrate
+rm -rf "$RK3566_MIG_SAVE"
+mkdir -p "$RK3566_MIG_SAVE/PSP/SYSTEM"
+printf 'default.ini:1\n' > "$RK3566_MIG_SAVE/PSP/SYSTEM/.gizlet-profile"
+cat <<'EOF' > "$RK3566_MIG_SAVE/PSP/SYSTEM/ppsspp.ini"
+[Graphics]
+GraphicsBackend = 0 (OPENGL)
+InternalResolution = 2
+AnisotropyLevel = 4
+VerticalSync = True
+BloomHack = 0
+DepthRasterMode = 0
+FrameSkip = 0
+AutoFrameSkip = False
+EOF
+PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="anbernic,rg353v:rockchip,rk3566" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$RK3566_MIG_SAVE" >/dev/null
+for kv in \
+    'GraphicsBackend = 0 (OPENGL)' \
+    'InternalResolution = 2' \
+    'AnisotropyLevel = 0' \
+    'VerticalSync = False' \
+    'BloomHack = 2' \
+    'DepthRasterMode = 1' \
+    'FrameSkip = 1' \
+    'AutoFrameSkip = True'
+do
+    grep -Fxq "$kv" "$RK3566_MIG_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+        echo "FAIL: RK3566 default.ini:1 migration missing '$kv'" >&2
+        cat "$RK3566_MIG_SAVE/PSP/SYSTEM/ppsspp.ini" >&2
+        exit 1
+    }
+done
+[ "$(cat "$RK3566_MIG_SAVE/PSP/SYSTEM/.gizlet-profile")" = "rockchip,rk3566.ini:2" ] || {
+    echo "FAIL: RK3566 migration did not update .gizlet-profile stamp" >&2
+    exit 1
+}
+sed -i 's/^VerticalSync = False$/VerticalSync = True/' "$RK3566_MIG_SAVE/PSP/SYSTEM/ppsspp.ini"
+PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="anbernic,rg353v:rockchip,rk3566" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$RK3566_MIG_SAVE" >/dev/null
+grep -Fxq 'VerticalSync = True' "$RK3566_MIG_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+    echo "FAIL: post-migration RK3566 user revert of VerticalSync was overwritten" >&2
+    exit 1
+}
+echo "PASS: RK3566 profile selection & default.ini:1 migration (rockchip,rk3566.ini:2)"
+
+# Verify Allwinner A133 profile selection (allwinner,sun50i-a133.ini) and default.ini:1 migration.
+A133_SAVE=/tmp/fake-save-a133
+rm -rf "$A133_SAVE"
+mkdir -p "$A133_SAVE/PSP/SYSTEM"
+printf 'default.ini:1\n' > "$A133_SAVE/PSP/SYSTEM/.gizlet-profile"
+cat <<'EOF' > "$A133_SAVE/PSP/SYSTEM/ppsspp.ini"
+[Graphics]
+GraphicsBackend = 0 (OPENGL)
+InternalResolution = 1
+AnisotropyLevel = 4
+VerticalSync = True
+BloomHack = 0
+DepthRasterMode = 0
+FrameSkip = 0
+AutoFrameSkip = False
+EOF
+a133_out=$(PATH="$FAKE_BIN:$PATH" \
+    XDG_RUNTIME_DIR="$STAGE_CHECK" \
+    GIZLET_RUNNER_ROOT="$RT" \
+    GIZLET_RUNTIME_1="$MOCK_RT1" \
+    GIZLET_LANG=zh_CN \
+    GIZLET_PPSSPP_COMPATIBLE="trimui,brick-pro:allwinner,sun50i-a133:allwinner,sun50i-a100" \
+    GIZLET_PPSSPP_DRY_RUN=1 \
+    "$RT/bin/launch" run --dir="$FAKE_GAME" --entry=test.iso --save="$A133_SAVE")
+printf '%s\n' "$a133_out" | grep -q 'DRY_RUN root=/ save=/save rom=/game/test.iso ld_ok=1 rt1_ok=1 game_ro=1 profile=allwinner,sun50i-a133.ini' || {
+    echo "FAIL: unexpected A133 dry-run output: $a133_out" >&2
+    exit 1
+}
+for kv in \
+    'GraphicsBackend = 0 (OPENGL)' \
+    'InternalResolution = 1' \
+    'AnisotropyLevel = 0' \
+    'VerticalSync = False' \
+    'BloomHack = 2' \
+    'DepthRasterMode = 1' \
+    'FrameSkip = 1' \
+    'AutoFrameSkip = True'
+do
+    grep -Fxq "$kv" "$A133_SAVE/PSP/SYSTEM/ppsspp.ini" || {
+        echo "FAIL: A133 migration missing '$kv'" >&2
+        cat "$A133_SAVE/PSP/SYSTEM/ppsspp.ini" >&2
+        exit 1
+    }
+done
+[ "$(cat "$A133_SAVE/PSP/SYSTEM/.gizlet-profile")" = "allwinner,sun50i-a133.ini:2" ] || {
+    echo "FAIL: unexpected A133 .gizlet-profile stamp" >&2
+    exit 1
+}
+echo "PASS: A133 profile selection & default.ini:1 migration (allwinner,sun50i-a133.ini:2)"
 
 # Verify Runtime 1 gizlet-run handoff (single source of truth for GPU/EGL/Vulkan/audio)
 # using a dynamically-linked probe binary installed at MOCK_RT1/bin/gizlet-run.
